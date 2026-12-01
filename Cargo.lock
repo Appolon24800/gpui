@@ -2533,6 +2533,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpui_android"
+version = "0.1.0"
+dependencies = [
+ "accesskit",
+ "anyhow",
+ "futures",
+ "gpui",
+ "gpui_util",
+ "gpui_wgpu",
+ "libc",
+ "log",
+ "ndk-sys",
+ "parking_lot",
+ "raw-window-handle",
+ "uuid",
+]
+
+[[package]]
 name = "gpui_apple"
 version = "0.1.0"
 dependencies = [
@@ -2675,6 +2693,7 @@ dependencies = [
  "bench_metrics",
  "criterion",
  "gpui",
+ "gpui_android",
  "gpui_linux",
  "gpui_macos",
  "gpui_wgpu",

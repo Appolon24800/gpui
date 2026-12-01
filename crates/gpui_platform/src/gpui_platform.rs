@@ -31,12 +31,18 @@ pub fn linux(allowed_modes: gpui::WindowingModes) -> gpui::Application {
 /// Returns the default [`Platform`] for the current OS.
 pub fn current_platform(headless: bool) -> Rc<dyn Platform> {
     #[cfg(not(any(
+        target_os = "android",
         target_os = "linux",
         target_os = "freebsd",
         target_os = "macos",
         target_os = "windows"
     )))]
     compile_error!("this fork carries no backend for this platform yet");
+
+    #[cfg(target_os = "android")]
+    {
+        Rc::new(gpui_android::AndroidPlatform::new(headless))
+    }
 
     #[cfg(target_os = "macos")]
     {

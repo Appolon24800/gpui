@@ -4,6 +4,7 @@ members = [
     "crates/bench_metrics",
     "crates/collections",
     "crates/gpui",
+    "crates/gpui_android",
     "crates/gpui_apple",
     "crates/gpui_linux",
     "crates/gpui_macos",
@@ -36,6 +37,7 @@ bench_metrics = { path = "crates/bench_metrics" }
 collections = { path = "crates/collections", version = "0.1.0" }
 derive_refineable = { path = "crates/refineable/derive_refineable" }
 gpui = { path = "crates/gpui", default-features = false }
+gpui_android = { path = "crates/gpui_android" }
 gpui_apple = { path = "crates/gpui_apple" }
 gpui_linux = { path = "crates/gpui_linux", default-features = false }
 gpui_macos = { path = "crates/gpui_macos", default-features = false }
@@ -240,6 +242,7 @@ moka = { version = "0.12.10", features = ["sync"] }
 naga = { git = "https://github.com/gfx-rs/wgpu", rev = "3b3506ea31154edc04de64debda0e780cba2639c", default-features = false }
 nanoid = "0.4"
 nbformat = "1.2.0"
+ndk-sys = "0.6.0"
 nix = "0.30"
 notify-rust = "4"
 nucleo = { package = "nucleo-matcher", version = "0.3" }
