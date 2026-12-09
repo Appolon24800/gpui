@@ -601,6 +601,15 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Shows this element and its subtree as one composited image at `opacity`, from 0 to 1,
+    /// without changing layout. Unlike [`Self::opacity`], nothing is baked into the primitives,
+    /// so a layer kept from an earlier frame stays kept while it fades. Only the wgpu renderer
+    /// applies it yet.
+    fn layer_opacity(mut self, opacity: f32) -> Self {
+        self.style().filter.get_or_insert_default().opacity = Some(opacity);
+        self
+    }
+
     /// Sets where [`Self::layer_scale`] grows from, as a fraction of this
     /// element's bounds: `(0., 0.5)` scales out from the middle of its left
     /// edge. Without this a scale grows from the centre.

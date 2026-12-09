@@ -3,7 +3,8 @@
 // decodes the same records from a texture instead.
 //
 // All buffers share `@group(1) @binding(0)` because each pipeline binds only the
-// buffer its own entry points read.
+// buffer its own entry points read. Each binding covers the whole instance buffer, and
+// draws pick their records through `instance_index`, so loads index absolutely.
 
 @group(1) @binding(0) var<storage, read> b_quads: array<Quad>;
 @group(1) @binding(0) var<storage, read> b_shadows: array<Shadow>;
@@ -31,11 +32,11 @@ fn load_path_tile(instance_id: u32) -> PathTile {
 }
 
 fn load_path_curve(index: u32) -> PathCurve {
-    return b_path_curves[index];
+    return b_path_curves[globals.path_curve_base + index];
 }
 
 fn load_path_paint(index: u32) -> PathPaint {
-    return b_path_paints[index];
+    return b_path_paints[globals.path_paint_base + index];
 }
 
 fn load_underline(instance_id: u32) -> Underline {

@@ -1112,6 +1112,9 @@ pub struct Filter {
     pub corners: Corners<ScaledPixels>,
     /// How far the corners of `clip` are smoothed towards a squircle, from 0 to 1, as on a quad.
     pub corner_smoothing: f32,
+    /// How much of the layer shows, from 0 to 1, applied to the layer as a whole on its way back.
+    /// Renderers other than wgpu do not apply it yet.
+    pub opacity: f32,
 }
 
 /// The widest blur, as a standard deviation in scaled pixels, that runs as a gaussian at full
@@ -1263,6 +1266,7 @@ impl Default for Filter {
             clip: Bounds::default(),
             corners: Corners::default(),
             corner_smoothing: 0.0,
+            opacity: 1.0,
         }
     }
 }
@@ -1270,7 +1274,7 @@ impl Default for Filter {
 impl Filter {
     /// Whether the layer changes its contents at all.
     pub fn is_noop(&self) -> bool {
-        self.blur <= 0. && !self.masks() && !self.transforms()
+        self.blur <= 0. && !self.masks() && !self.transforms() && self.opacity >= 1.
     }
 
     /// Whether the layer is clipped to rounded corners on its way back.

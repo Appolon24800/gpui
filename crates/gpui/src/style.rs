@@ -530,6 +530,9 @@ pub struct LayerFilter {
     /// Clip the layer to the element's bounds and its rounded corners. An element without
     /// rounded corners paints as it would without the layer.
     pub clip_corners: bool,
+    /// Show this much of the composited layer, from 0 to 1, as one image rather than primitive
+    /// by primitive. Only the wgpu renderer applies it yet.
+    pub opacity: Option<f32>,
 }
 
 impl LayerFilter {
@@ -545,6 +548,7 @@ impl LayerFilter {
             && self
                 .translate
                 .is_none_or(|translate| translate == Point::default())
+            && self.opacity.is_none_or(|opacity| opacity >= 1.0)
     }
 }
 

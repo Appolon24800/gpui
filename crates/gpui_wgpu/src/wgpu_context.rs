@@ -451,6 +451,13 @@ impl WgpuContext {
             );
         }
 
+        // Frame stats time each frame on the GPU as well, where the adapter can say how long.
+        let timestamps =
+            wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+        if gpui::frame_stats::enabled() && adapter.features().contains(timestamps) {
+            required_features |= timestamps;
+        }
+
         let color_atlas_texture_format = Self::select_color_texture_format(adapter)?;
         let base_limits = if Self::requires_texture_instance_data(adapter) {
             wgpu::Limits::downlevel_webgl2_defaults()
@@ -482,11 +489,18 @@ impl WgpuContext {
         ))
     }
 
+    /// The instance every renderer and its adapter come from. On Android it leaves out
+    /// `InstanceFlags::DEBUG`, which only names objects for a debugger: the API 36 emulator's
+    /// Vulkan driver crashes in `vkSetDebugUtilsObjectNameEXT`, so a debug build could not start.
     #[cfg(not(target_family = "wasm"))]
     pub fn instance(display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>) -> wgpu::Instance {
+        let mut flags = wgpu::InstanceFlags::default();
+        if cfg!(target_os = "android") {
+            flags.remove(wgpu::InstanceFlags::DEBUG);
+        }
         wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
-            flags: wgpu::InstanceFlags::default(),
+            flags,
             backend_options: wgpu::BackendOptions::default(),
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
             display,

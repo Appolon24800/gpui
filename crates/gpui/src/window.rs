@@ -5768,6 +5768,7 @@ impl Window {
             translate: filter.translate.map_or_else(Point::default, |translation| {
                 translation.scale(scale_factor)
             }),
+            opacity: filter.opacity.map_or(1., |opacity| opacity.clamp(0., 1.)),
         };
         if filter.is_noop() {
             return f(self);
@@ -7354,6 +7355,12 @@ impl Window {
     /// dispatches whatever it resolves (scroll steps, synthesized taps)
     /// through the ordinary mouse-event path.
     fn dispatch_touch_event(&mut self, event: &TouchEvent, cx: &mut App) {
+        if matches!(
+            event.phase,
+            crate::TouchPhase::Started | crate::TouchPhase::Ended
+        ) {
+            crate::wake_gpu();
+        }
         let mut event = event.clone();
         if !self.touch_prediction_enabled {
             event.predicted_position = None;
@@ -7405,6 +7412,7 @@ impl Window {
                 self.dispatch_mouse_event(&down, cx);
                 cx.propagate_event = true;
                 self.dispatch_mouse_event(&up, cx);
+                self.lift_pointer(cx);
             }
             RecognizedTouchGesture::TouchDrag(touch_drag) => {
                 self.mouse_position = touch_drag.start_position;
@@ -7440,9 +7448,26 @@ impl Window {
                 }
                 if ended {
                     self.long_press_capture = None;
+                    self.lift_pointer(cx);
                 }
             }
         }
+    }
+
+    /// Moves the pointer off the window once a finger lifts, since a lifted finger hovers
+    /// nothing. Left where the touch ended, it would keep whatever now sits there lit, such as
+    /// the first item of a menu the touch opened.
+    fn lift_pointer(&mut self, cx: &mut App) {
+        self.mouse_position = point(px(-1e6), px(-1e6));
+        cx.propagate_event = true;
+        self.dispatch_mouse_event(
+            &MouseMoveEvent {
+                position: self.mouse_position,
+                pressed_button: None,
+                modifiers: Modifiers::default(),
+            },
+            cx,
+        );
     }
 
     fn schedule_long_press_timer(&mut self, cx: &mut App) {

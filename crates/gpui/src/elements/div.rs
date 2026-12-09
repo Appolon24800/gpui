@@ -3136,8 +3136,12 @@ impl Interactivity {
                             return;
                         }
 
+                        // A move with no button held cannot drag: a press left pending by an
+                        // element that vanished before its release, such as one whose click
+                        // navigated away, would otherwise drag along with the next move.
                         let mut pending_mouse_down = pending_mouse_down.borrow_mut();
                         if let Some(mouse_down) = pending_mouse_down.clone()
+                            && event.pressed_button == Some(MouseButton::Left)
                             && !cx.has_active_drag()
                             && (event.position - mouse_down.position).magnitude() > DRAG_THRESHOLD
                             && let Some(listener) = drag_listener.take()

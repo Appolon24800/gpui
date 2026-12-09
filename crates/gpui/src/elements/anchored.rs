@@ -5,7 +5,7 @@ use smallvec::SmallVec;
 use crate::{
     Anchor, AnyElement, App, Axis, Bounds, Display, Edges, Element, GlobalElementId,
     InspectorElementId, LayoutId, ParentElement, Pixels, Point, Position, Size, Style, Window,
-    point, px,
+    point, px, size,
 };
 
 /// The state that the anchored element element uses to track its children.
@@ -178,9 +178,21 @@ impl Element for Anchored {
             self.offset,
         );
 
+        // A phone's system bars, cutouts and keyboard cover parts of the window, so an anchored
+        // element keeps clear of them as it does of the window's edges. A desktop window reports
+        // none.
+        let insets = window.insets();
+        let clear = Edges {
+            bottom: insets.safe_area.bottom.max(insets.ime.bottom),
+            ..insets.safe_area
+        };
+        let viewport = window.viewport_size();
         let limits = Bounds {
-            origin: Point::default(),
-            size: window.viewport_size(),
+            origin: point(clear.left, clear.top),
+            size: size(
+                (viewport.width - clear.left - clear.right).max(px(0.)),
+                (viewport.height - clear.top - clear.bottom).max(px(0.)),
+            ),
         };
 
         if let Placement::Attached { target, mut corner } = self.placement {
