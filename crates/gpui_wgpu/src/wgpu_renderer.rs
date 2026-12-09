@@ -159,7 +159,8 @@ struct WgpuPipelines {
     backdrops: wgpu::RenderPipeline,
     backdrop_punch: wgpu::RenderPipeline,
     gaussian: wgpu::RenderPipeline,
-    box_down: wgpu::RenderPipeline,
+    pyramid_down: wgpu::RenderPipeline,
+    pyramid_up: wgpu::RenderPipeline,
     blit: wgpu::RenderPipeline,
     composite: wgpu::RenderPipeline,
     masked: wgpu::RenderPipeline,
@@ -410,9 +411,8 @@ fn register_gpu_wake(device: &wgpu::Device, queue: &wgpu::Queue) {
     })));
 }
 
-/// How many blurred layers the cache keeps at most. Each holds its blur at a reduced level, a
-/// quarter of the frame's pixels at most.
-const BLURRED_LAYERS_KEPT: usize = 32;
+/// How many full-size blurred layers the cache keeps between frames.
+const BLURRED_LAYERS_KEPT: usize = 8;
 
 /// How many frames the GPU timer can have in flight at once.
 const GPU_TIMER_SLOTS: usize = 4;
@@ -528,10 +528,8 @@ impl GpuTimer {
 struct BlurredLayer {
     /// A hash of what the layer drew, its blur and where it was clipped.
     key: u64,
-    /// The level the blur runs at, which sets the size of `reduced`.
-    levels: usize,
-    /// The finished blur, at that level's size.
-    reduced: Scratch,
+    /// The finished blur at the frame's size.
+    image: Scratch,
     /// The last frame that drew or composited it.
     frame: u64,
     /// When that frame was drawn.
@@ -1457,10 +1455,23 @@ impl WgpuRendererCore {
             &shader_module,
         );
 
-        let box_down = create_pipeline(
-            "box_down",
+        let pyramid_down = create_pipeline(
+            "pyramid_down",
             "vs_blur",
-            "fs_box_down",
+            "fs_pyramid_down",
+            &layouts.globals,
+            &layouts.instances,
+            Some(&layouts.texture),
+            wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(opaque_target.clone())],
+            false,
+            &shader_module,
+        );
+
+        let pyramid_up = create_pipeline(
+            "pyramid_up",
+            "vs_blur",
+            "fs_pyramid_up",
             &layouts.globals,
             &layouts.instances,
             Some(&layouts.texture),
@@ -1683,7 +1694,8 @@ impl WgpuRendererCore {
             backdrops,
             backdrop_punch,
             gaussian,
-            box_down,
+            pyramid_down,
+            pyramid_up,
             blit,
             composite,
             masked,
@@ -1859,10 +1871,14 @@ impl WgpuRendererCore {
             BlurPasses::Gaussian(sigma) => {
                 self.gaussian_blur(encoder, source, spare, sigma, clip, instance_offset)
             }
-            BlurPasses::Pyramid(_) => {
-                let blur = BoxBlur::for_sigma(sigma);
-                self.box_blur(encoder, source, blur, clip, instance_offset, None)
-            }
+            BlurPasses::Pyramid(pyramid) => self.pyramid_blur(
+                encoder,
+                source,
+                spare.then_some(source),
+                pyramid,
+                clip,
+                instance_offset,
+            ),
         }
     }
 
@@ -1941,22 +1957,19 @@ impl WgpuRendererCore {
         Ok(scratch)
     }
 
-    /// Blurs a source with a [`BoxBlur`]: one pass boxes it down to the blur's level and a
-    /// gaussian across and along blurs it there. Returns that level, which whatever composites
-    /// the blur reads through `blur_read` in the shaders, without passes back up to full size.
-    /// The blur lands in `into` when it is given, a kept layer's own texture, and in the shared
-    /// target for its level otherwise.
-    fn box_blur(
+    /// Blurs at successively smaller levels and upsamples to the original size.
+    fn pyramid_blur(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         source: &wgpu::TextureView,
-        blur: BoxBlur,
+        destination: Option<&wgpu::TextureView>,
+        pyramid: Pyramid,
         clip: Option<Bounds<ScaledPixels>>,
         instance_offset: &mut u64,
-        into: Option<wgpu::TextureView>,
     ) -> Result<wgpu::TextureView> {
-        let level = blur.levels;
-        let mut params = |label: &str, direction: [f32; 2], radius: f32| {
+        let deepest = pyramid.levels;
+        // A pass reads a level of its own, so each gets its own parameters, which name it.
+        let mut params = |label: &str, level: usize, direction: [f32; 2], radius: f32| {
             self.write_instance_binding(
                 label,
                 instance_offset,
@@ -1967,48 +1980,75 @@ impl WgpuRendererCore {
                 }],
             )
         };
-        let down = params("box_down", [0., 0.], 0.)?;
-        let across = params("box_across", [1., 0.], blur.sigma)?;
-        let along = params("box_along", [0., 1.], blur.sigma)?;
-        let reduced = into.unwrap_or_else(|| self.filter_view(FilterTarget::Level(level)));
-        let spread = self.filter_view(FilterTarget::Spread(level));
+        let reads = (0..=deepest)
+            .map(|level| params("pyramid_bind_group", level, [0., 0.], 0.))
+            .collect::<Result<Vec<_>>>()?;
+        let across = params("pyramid_across", deepest, [1., 0.], pyramid.sigma)?;
+        let along = params("pyramid_along", deepest, [0., 1.], pyramid.sigma)?;
+        let levels: Vec<wgpu::TextureView> = (0..=deepest)
+            .map(|level| match (level, destination) {
+                (0, Some(destination)) => destination.clone(),
+                _ => self.filter_view(FilterTarget::Level(level)),
+            })
+            .collect();
+        let spread = self.filter_view(FilterTarget::Spread(deepest));
         let resources = self.resources();
-        let box_down = resources.pipelines.box_down.clone();
+        let down = resources.pipelines.pyramid_down.clone();
+        let up = resources.pipelines.pyramid_up.clone();
         let gaussian = resources.pipelines.gaussian.clone();
-        // The targets are never cleared, so each pass writes the clip grown by everything the
-        // passes after it read, which keeps stale texels out of what the composite samples.
-        let shrink = 1 << level;
-        let within =
-            |margin: f32| clip.map(|clip| self.scissor(clip.dilate(ScaledPixels(margin)), shrink));
 
+        // The targets are never cleared, so a pass reads stale texels past what the one before
+        // it wrote. Each pass writes the clip grown by everything the passes after it read, which
+        // keeps those stale texels out of the clip.
+        let within = |level: usize, margin: f32| {
+            clip.map(|clip| self.scissor(clip.dilate(ScaledPixels(margin)), 1 << level))
+        };
+
+        for level in 1..=deepest {
+            let from = match level {
+                1 => source,
+                _ => &levels[level - 1],
+            };
+            self.fullscreen_pass(
+                encoder,
+                "pyramid_down",
+                &down,
+                from,
+                &levels[level],
+                &reads[level - 1],
+                within(level, pyramid.down_margin(level)),
+            );
+        }
         self.fullscreen_pass(
             encoder,
-            "box_down",
-            &box_down,
-            source,
-            &reduced,
-            &down,
-            within(blur.down_margin()),
-        );
-        self.fullscreen_pass(
-            encoder,
-            "box_across",
+            "pyramid_across",
             &gaussian,
-            &reduced,
+            &levels[deepest],
             &spread,
             &across,
-            within(blur.across_margin()),
+            within(deepest, pyramid.across_margin()),
         );
         self.fullscreen_pass(
             encoder,
-            "box_along",
+            "pyramid_along",
             &gaussian,
             &spread,
-            &reduced,
+            &levels[deepest],
             &along,
-            within(blur.along_margin()),
+            within(deepest, pyramid.along_margin()),
         );
-        Ok(reduced)
+        for level in (0..deepest).rev() {
+            self.fullscreen_pass(
+                encoder,
+                "pyramid_up",
+                &up,
+                &levels[level + 1],
+                &levels[level],
+                &reads[level + 1],
+                within(level, pyramid.up_margin(level)),
+            );
+        }
+        Ok(levels[0].clone())
     }
 
     /// Draws one full-screen pass from `source` into `target`, within `within` when it is given.
@@ -2217,9 +2257,7 @@ impl WgpuRendererCore {
             0,
             &view,
             instance_offset,
-            frame.kept[index]
-                .fill()
-                .or_else(|| own_blur(&layer).then(|| transient_key(index))),
+            frame.kept[index].fill(),
             Some(view.clone()),
         )?;
         Ok(Prerendered {
@@ -2263,7 +2301,7 @@ impl WgpuRendererCore {
             instance_offset,
             &[mask_params(layer, clip)],
         )?;
-        let reduced = self.blurred_layers[at].reduced.view.clone();
+        let reduced = self.blurred_layers[at].image.view.clone();
         self.composite_layer(
             &reduced,
             layer.destination_scissor_bounds(clip),
@@ -2388,13 +2426,12 @@ impl WgpuRendererCore {
         }
     }
 
-    /// A texture to keep a layer's blur in under `key`: one no layer has used this frame, at
-    /// the same level, or a new one.
-    fn claim_blurred_layer(&mut self, key: u64, levels: usize) -> wgpu::TextureView {
+    /// Finds an unused texture for this layer's blur or allocates one.
+    fn claim_blurred_layer(&mut self, key: u64) -> wgpu::TextureView {
         let frame = self.frame_count;
         // The texture this key had before goes first, so a layer drawn every frame keeps its
         // own and leaves the ones kept for other layers alone.
-        let free = |kept: &BlurredLayer| kept.frame != frame && kept.levels == levels;
+        let free = |kept: &BlurredLayer| kept.frame != frame;
         let at = self
             .blurred_layers
             .iter()
@@ -2404,22 +2441,21 @@ impl WgpuRendererCore {
             kept.key = key;
             kept.frame = frame;
             kept.used = self.frame_time;
-            return kept.reduced.view.clone();
+            return kept.image.view.clone();
         }
-        let reduced = Scratch::new(
+        let image = Scratch::new(
             &self.resources().device,
             "blurred_layer",
             self.target_format,
-            shrunk(self.frame_size, 1 << levels),
+            self.frame_size,
             1,
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             self.frame_time,
         );
-        let view = reduced.view.clone();
+        let view = image.view.clone();
         self.blurred_layers.push(BlurredLayer {
             key,
-            levels,
-            reduced,
+            image,
             frame,
             used: self.frame_time,
         });
@@ -2439,8 +2475,8 @@ impl WgpuRendererCore {
             count += 1;
             let keep = count <= BLURRED_LAYERS_KEPT && now.duration_since(kept.used) < IDLE_RELEASE;
             if !keep {
-                bind_groups.borrow_mut().remove(&kept.reduced.view);
-                kept.reduced.texture.destroy();
+                bind_groups.borrow_mut().remove(&kept.image.view);
+                kept.image.texture.destroy();
             }
             keep
         });
@@ -2965,14 +3001,10 @@ impl WgpuRendererCore {
 
         // A backdrop near the right or bottom edge reads what the scene drew past it, so the
         // frame is drawn that much larger and only the window's part of it is shown. A frame
-        // drawn straight into the window has nowhere to put it. An Android window is opaque and
-        // fills its screen, so nothing shows through a blur at its edge, and the room past it
-        // only made every target and every pass of the frame larger: 60% more pixels on a
-        // 1080 by 2400 screen under the player bar's backdrop.
-        let drawn_past = !self.uses_texture_instance_data && !cfg!(target_os = "android");
-        let overscan = match drawn_past {
-            false => (0, 0),
-            true => (
+        // drawn straight into the window has nowhere to put it.
+        let overscan = match self.uses_texture_instance_data {
+            true => (0, 0),
+            false => (
                 (scene.overscan.width.0.max(0) as u32)
                     .min(self.max_texture_size - size.width.0 as u32),
                 (scene.overscan.height.0.max(0) as u32)
@@ -3542,11 +3574,17 @@ impl WgpuRendererCore {
             // A layer the cache keeps blurs into a texture of its own, which later frames
             // composite while the layer stays the same.
             (None, true) if let Some(key) = keep => {
-                let blur = BoxBlur::for_sigma(layer.filter.blur);
-                let into = self.claim_blurred_layer(key, blur.levels);
+                let pyramid = Pyramid::for_sigma(layer.filter.blur);
+                let into = self.claim_blurred_layer(key);
                 let bounds = Some(layer.blur_bounds(clip));
-                let blurred =
-                    self.box_blur(encoder, &source, blur, bounds, instance_offset, Some(into))?;
+                let blurred = self.pyramid_blur(
+                    encoder,
+                    &source,
+                    Some(&into),
+                    pyramid,
+                    bounds,
+                    instance_offset,
+                )?;
                 (blurred, Composite::of(layer))
             }
             (None, true) => (
@@ -4715,66 +4753,6 @@ impl Composite {
     }
 }
 
-/// A wide blur in three passes. One pass averages the source down to a level `2^levels` times
-/// smaller, in boxes of that many texels a side, a separable gaussian blurs that level, and the
-/// composite reads it through a cubic B-spline. A pyramid that halves the image a level at a
-/// time and grows it back the same way takes `2 * levels + 2` passes for the same blur, and
-/// every pass costs the CPU a render pass and a command buffer of its own.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct BoxBlur {
-    /// How many times the level the gaussian runs at is halved, as a [`Pyramid`] would choose.
-    levels: usize,
-    /// The standard deviation of the gaussian, in texels of that level.
-    sigma: f32,
-}
-
-impl BoxBlur {
-    /// The passes that spread a point as far as a gaussian of standard deviation `sigma`, in
-    /// scaled pixels. The box adds `(side² - 1) / 12` of variance in frame pixels and the
-    /// spline a third of a texel squared, so the gaussian spreads only what is left.
-    fn for_sigma(sigma: f32) -> Self {
-        let levels = Pyramid::for_sigma(sigma).levels;
-        let side = (1u32 << levels) as f32;
-        let added = (side * side - 1.) / 12. + side * side / 3.;
-        let rest = (sigma * sigma - added).max(0.);
-        Self {
-            levels,
-            sigma: (rest.sqrt() / side).clamp(0.5, 8.),
-        }
-    }
-
-    /// The side of the box each texel of the level averages, in frame pixels.
-    fn side(self) -> f32 {
-        (1u32 << self.levels) as f32
-    }
-
-    /// How far the gaussian reads to either side, in texels of the level.
-    fn spread(self) -> f32 {
-        (self.sigma * GAUSSIAN_REACH).ceil() + 1.
-    }
-
-    /// How far around the clip the pass along writes: the spline reads two texels to either
-    /// side of the one under a point, and one more covers the rounding of the clip.
-    fn along_margin(self) -> f32 {
-        3. * self.side() + 1.
-    }
-
-    /// How far around the clip the pass across writes, which the pass along reads.
-    fn across_margin(self) -> f32 {
-        self.along_margin() + self.spread() * self.side()
-    }
-
-    /// How far around the clip the pass down writes, which the pass across reads.
-    fn down_margin(self) -> f32 {
-        self.across_margin() + self.spread() * self.side()
-    }
-
-    /// How far around the clip the source has to hold what lies under it.
-    fn source_margin(self) -> f32 {
-        self.down_margin() + self.side()
-    }
-}
-
 /// A batch of the frame and what drawing it needs to know ahead of the frame loop.
 struct FrameBatch {
     batch: PrimitiveBatch,
@@ -4857,20 +4835,13 @@ fn prerenderable_tree(scene: &Scene, kept: &[Kept], index: usize) -> bool {
 }
 
 /// Whether a blurred layer the cache does not key can still blur into a texture of its own: a
-/// wide blur, which `close_layer` sends to a claimed texture, unlike a narrow one, which uses the
-/// shared scratch target.
+/// wide blur, which writes back to the layer's texture. A narrow blur uses shared scratch.
 fn own_blur(layer: &LayerEffect) -> bool {
     layer.filter.blurs()
         && matches!(
             BlurPasses::for_sigma(layer.filter.blur),
             BlurPasses::Pyramid(_)
         )
-}
-
-/// The key a layer drawn ahead of the frame claims its blur's texture under when the cache cannot
-/// key its contents. Nothing ever looks it up, and the next frame claims the same texture again.
-fn transient_key(index: usize) -> u64 {
-    u64::MAX - index as u64
 }
 
 /// What the cache makes of a filtered layer this frame.
@@ -4985,10 +4956,7 @@ fn hash_drawn<T: Copy>(hasher: &mut impl Hasher, items: &[T]) {
 
 /// How far around a blurred area its source has to hold what lies under it.
 fn blur_margin(sigma: f32) -> ScaledPixels {
-    match BlurPasses::for_sigma(sigma) {
-        gaussian @ BlurPasses::Gaussian(_) => gaussian.source_margin(),
-        BlurPasses::Pyramid(_) => ScaledPixels(BoxBlur::for_sigma(sigma).source_margin()),
-    }
+    BlurPasses::for_sigma(sigma).source_margin()
 }
 
 fn mask_params(layer: LayerEffect, destination_span: Bounds<ScaledPixels>) -> MaskParams {

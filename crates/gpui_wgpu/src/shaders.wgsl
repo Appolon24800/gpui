@@ -1645,7 +1645,7 @@ fn vs_backdrop(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) i
 fn fs_backdrop(input: BackdropVarying) -> @location(0) vec4<f32> {
     let backdrop = load_backdrop(input.backdrop_id);
     let position = input.position.xy;
-    let sampled = blur_read(position);
+    let sampled = textureSample(t_sprite, s_sprite, position / globals.viewport_size);
     let distance = quad_sdf(position, backdrop.bounds, backdrop.corner_radii, backdrop.corner_smoothing);
     let coverage = saturate(0.5 - distance);
     let luma = dot(sampled.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -1671,9 +1671,9 @@ fn fs_backdrop_punch(input: BackdropVarying) -> @location(0) vec4<f32> {
 // --- blur --- //
 
 // A narrow blur runs `fs_gaussian` across and then down at full resolution, with `radius` as
-// its standard deviation. A wide one runs `fs_box_down` into a level halved `level` times and
-// `fs_gaussian` across and down there, and the composite reads that level with `blur_read`.
-// Every pass takes `level` as how many times the level it runs at is halved.
+// its standard deviation. A wide one runs a pyramid: `fs_pyramid_down` halves the image level by
+// level, `fs_gaussian` blurs the deepest level, and `fs_pyramid_up` grows it back level by level
+// to full size. Every pass takes `level` as how many times the texture it reads is halved.
 //
 // Nothing lies past the frame's edges, so every pass weighs its taps by how much of each falls
 // inside the frame and divides by the weight it kept. A blur against an edge then averages what
@@ -1766,59 +1766,38 @@ fn gaussian_pass(uv: vec2<f32>, direction: vec2<f32>, radius: f32, extent: vec2<
     return total / max(weight, 0.0001);
 }
 
-// Averages the full-size source down to the level a wide blur runs at, in one pass: a target
-// texel takes the `2^level` by `2^level` source texels under it. Each bilinear tap lands between
-// two by two of them, weighed by how much of those lies inside the frame.
-@fragment
-fn fs_box_down(input: BlurVarying) -> @location(0) vec4<f32> {
-    let blur = load_blur(input.instance_id);
+// Four taps at `centre` plus each of `offsets` and their mirror images, in texels of the texture
+// read, each weighed by how much of it falls within `extent`.
+fn pyramid_taps(centre: vec2<f32>, offset: vec2<f32>, extent: vec2<f32>) -> vec4<f32> {
     let size = vec2<f32>(textureDimensions(t_sprite));
-    let extent = globals.viewport_size;
-    let side = 1u << blur.level;
-    let origin = floor(input.position.xy) * f32(side);
     var total = vec4<f32>(0.0);
     var weight = 0.0;
-    for (var y = 1u; y < side; y += 2u) {
-        for (var x = 1u; x < side; x += 2u) {
-            let at = origin + vec2<f32>(f32(x), f32(y));
-            let span = saturate(min(at + 1.0, extent) - max(at - 1.0, vec2<f32>(0.0))) * 0.5;
-            let tap = span.x * span.y;
-            total += tap * textureSampleLevel(t_sprite, s_sprite, at / size, 0.0);
-            weight += tap;
-        }
+    for (var i = 0u; i < 4u; i++) {
+        let corner = vec2<f32>(select(-1.0, 1.0, (i & 1u) != 0u), select(-1.0, 1.0, (i & 2u) != 0u));
+        let at = centre + offset * corner;
+        let tap = blur_inside(at, extent);
+        total += tap * textureSample(t_sprite, s_sprite, at / size);
+        weight += tap;
     }
     return total / max(weight, 0.0001);
 }
 
-// Reads a blur at `point`, in frame pixels. A blur held at a reduced level is read through a cubic
-// B-spline over the four by four texels around the point, in four bilinear taps: a plain bilinear
-// read of a level that small shows its texels as a grid of soft squares, and the spline is smooth
-// across them. A full-size texture is read as it is.
-fn blur_read(point: vec2<f32>) -> vec4<f32> {
-    let size = vec2<f32>(textureDimensions(t_sprite));
-    let scale = exp2(round(log2(globals.viewport_size.x / size.x)));
-    if (scale < 1.5) {
-        return textureSampleLevel(t_sprite, s_sprite, point / globals.viewport_size, 0.0);
-    }
-    let coord = point / scale - 0.5;
-    let index = floor(coord);
-    let t = coord - index;
-    let t2 = t * t;
-    let t3 = t2 * t;
-    let w0 = (1.0 - 3.0 * t + 3.0 * t2 - t3) / 6.0;
-    let w1 = (4.0 - 6.0 * t2 + 3.0 * t3) / 6.0;
-    let w2 = (1.0 + 3.0 * t + 3.0 * t2 - 3.0 * t3) / 6.0;
-    let w3 = t3 / 6.0;
-    let g0 = w0 + w1;
-    let g1 = w2 + w3;
-    // texel `i` has its centre at `i + 0.5`
-    let h0 = (index - 0.5 + w1 / g0) / size;
-    let h1 = (index + 1.5 + w3 / g1) / size;
-    let top = g0.x * textureSampleLevel(t_sprite, s_sprite, vec2<f32>(h0.x, h0.y), 0.0)
-        + g1.x * textureSampleLevel(t_sprite, s_sprite, vec2<f32>(h1.x, h0.y), 0.0);
-    let bottom = g0.x * textureSampleLevel(t_sprite, s_sprite, vec2<f32>(h0.x, h1.y), 0.0)
-        + g1.x * textureSampleLevel(t_sprite, s_sprite, vec2<f32>(h1.x, h1.y), 0.0);
-    return g0.y * top + g1.y * bottom;
+// Halves the level it reads. A target texel sits over the corner of four source texels, and a
+// bilinear tap on each of the four corners around that one averages the four by four texels
+// under it.
+@fragment
+fn fs_pyramid_down(input: BlurVarying) -> @location(0) vec4<f32> {
+    let blur = load_blur(input.instance_id);
+    return pyramid_taps(input.position.xy * 2.0, vec2<f32>(1.0), blur_extent(blur.level));
+}
+
+// Doubles the level it reads, back towards full size. Four bilinear taps half a texel out on
+// each diagonal lay a box of one texel over the bilinear tent, which rounds off the corners a
+// tent alone leaves at every texel of the level below and keeps its grid from showing.
+@fragment
+fn fs_pyramid_up(input: BlurVarying) -> @location(0) vec4<f32> {
+    let blur = load_blur(input.instance_id);
+    return pyramid_taps(input.position.xy * 0.5, vec2<f32>(0.5), blur_extent(blur.level));
 }
 
 // Copies the frame into the window texel for texel. The frame can be larger than the window by
@@ -1857,7 +1836,8 @@ fn fs_mask(input: BlurVarying) -> @location(0) vec4<f32> {
     if (coverage <= 0.0) {
         return vec4<f32>(0.0);
     }
-    return blur_read(mask_texel(mask, source_point)) * coverage * mask.opacity;
+    let uv = mask_texel(mask, source_point) / globals.viewport_size;
+    return textureSample(t_sprite, s_sprite, uv) * coverage * mask.opacity;
 }
 
 // `fs_mask` for a layer the gaussian has only blurred across, which runs the pass down on the
