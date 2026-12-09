@@ -2868,7 +2868,7 @@ impl TransformationMatrix {
     }
 
     /// The smallest bounds that contain `bounds` once it is transformed.
-    pub(crate) fn transform_bounds(&self, bounds: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
+    pub fn transform_bounds(&self, bounds: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
         if *self == Self::unit() {
             return bounds;
         }
@@ -3136,6 +3136,17 @@ impl PaintedPath {
 
     pub fn tile_count(&self) -> usize {
         self.tiles.tiles().len()
+    }
+
+    /// The area the path paints in, before its content mask.
+    pub fn painted_bounds(&self) -> Bounds<ScaledPixels> {
+        self.bounds
+    }
+
+    /// Everything that decides the pixels the path paints: its paint, its tiles and their
+    /// curves. Two paths with the same painted bounds and the same records paint alike.
+    pub fn drawing(&self) -> (&PathPaint, &[PathTile], &[PathCurve]) {
+        (&self.paint, self.tiles.tiles(), self.tiles.curves())
     }
 
     pub fn append_to(

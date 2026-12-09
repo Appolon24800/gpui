@@ -1,3 +1,4 @@
+use crate::damage::{self, Damage, Rect};
 use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
@@ -11,7 +12,7 @@ use log::warn;
 #[cfg(not(target_family = "wasm"))]
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use smallvec::SmallVec;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::hash::{Hash as _, Hasher};
 use std::num::NonZeroU64;
 use std::ops::Range;
@@ -162,6 +163,8 @@ struct WgpuPipelines {
     pyramid_down: wgpu::RenderPipeline,
     pyramid_up: wgpu::RenderPipeline,
     blit: wgpu::RenderPipeline,
+    /// Clears what the pass is scissored to, for the damage of a frame drawn over the last one.
+    clear: wgpu::RenderPipeline,
     composite: wgpu::RenderPipeline,
     masked: wgpu::RenderPipeline,
     /// Composites a layer blurred across only, running the gaussian down on the way.
@@ -700,6 +703,11 @@ struct WgpuRendererCore {
     /// submitted, since wgpu stages every `write_buffer` call in a buffer of its own.
     instance_upload: Vec<u8>,
     instance_upload_start: u64,
+    /// What the instance buffer holds from `uploaded_start` on, as the last upload left it. Only
+    /// the blocks of a frame's records that differ from it are sent, since most of a frame's
+    /// primitives are those of the frame before.
+    uploaded: Vec<u8>,
+    uploaded_start: u64,
     /// Times frames on the GPU while frame stats are on and the device can.
     gpu_timer: Option<GpuTimer>,
     /// The targets layers drawn ahead of the frame are drawn into, one per layer, kept for the
@@ -731,6 +739,23 @@ struct WgpuRendererCore {
     /// The format of the frame, which the offscreen filter targets share.
     target_format: wgpu::TextureFormat,
     max_texture_size: u32,
+    /// Whether frames are drawn into a kept copy of the last one, redrawing only what changed.
+    /// On for windows unless `GPUI_DAMAGE=0`.
+    tracks_damage: bool,
+    /// Compares each frame with the last, see [`damage`].
+    damage: damage::Tracker,
+    /// The colour the kept copy of the frame was cleared to.
+    cleared: Option<wgpu::Color>,
+    /// Whether every frame drawn from its damage is checked against the same frame drawn whole,
+    /// see [`Self::check_damage`].
+    checks_damage: bool,
+    /// Whether the frame being recorded is that whole frame.
+    checking: bool,
+    /// Frames checked, and of those the ones that differed.
+    checked: (u64, u64),
+    /// The scissor the pass being recorded was begun with, which a draw that scissors itself
+    /// restores afterwards.
+    pass_scissor: Cell<[u32; 4]>,
 }
 
 /// GPU resources of a windowed renderer. A surface is only ever configured against the
@@ -1014,7 +1039,11 @@ impl WgpuRenderer {
         if cfg!(target_os = "android") {
             register_gpu_wake(&context.device, &context.queue);
         }
-        let core = WgpuRendererCore::new(context, atlas.clone(), surface_format, alpha_mode);
+        let mut core = WgpuRendererCore::new(context, atlas.clone(), surface_format, alpha_mode);
+        core.tracks_damage = !core.uses_texture_instance_data
+            && std::env::var_os("GPUI_DAMAGE").is_none_or(|value| value != "0");
+        core.checks_damage =
+            core.tracks_damage && std::env::var_os("GPUI_DAMAGE_VERIFY").is_some_and(|v| v == "1");
 
         Ok(Self {
             context: gpu_context,
@@ -1489,7 +1518,32 @@ impl WgpuRendererCore {
             &layouts.instances,
             Some(&layouts.texture),
             wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(opaque_target)],
+            &[Some(opaque_target.clone())],
+            false,
+            &shader_module,
+        );
+
+        // Writes the blend constant, the frame's clear colour, over whatever was there.
+        let constant = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Constant,
+            dst_factor: wgpu::BlendFactor::Zero,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let clear = create_pipeline(
+            "clear",
+            "vs_blur",
+            "fs_clear",
+            &layouts.globals,
+            &layouts.instances,
+            None,
+            wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(wgpu::ColorTargetState {
+                blend: Some(wgpu::BlendState {
+                    color: constant,
+                    alpha: constant,
+                }),
+                ..opaque_target
+            })],
             false,
             &shader_module,
         );
@@ -1697,6 +1751,7 @@ impl WgpuRendererCore {
             pyramid_down,
             pyramid_up,
             blit,
+            clear,
             composite,
             masked,
             blurred,
@@ -1718,12 +1773,15 @@ impl WgpuRendererCore {
 
     /// Begins a pass into `view` with `globals` bound, since draws inside a pass leave the
     /// globals to it.
+    /// The pass is scissored to `need`, what the target has to hold this frame, or left whole for
+    /// `None`.
     fn resume_pass<'a>(
+        &self,
         encoder: &'a mut wgpu::CommandEncoder,
         label: &str,
         view: &wgpu::TextureView,
         load: wgpu::LoadOp<wgpu::Color>,
-        globals: &wgpu::BindGroup,
+        need: Option<Rect>,
     ) -> wgpu::RenderPass<'a> {
         gpui::frame_stats::count_pass();
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1740,8 +1798,18 @@ impl WgpuRendererCore {
             depth_stencil_attachment: None,
             ..Default::default()
         });
-        pass.set_bind_group(0, globals, &[]);
+        pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
+        self.restrict(&mut pass, need);
         pass
+    }
+
+    /// Scissors the pass in hand to `need`, or to the whole target for `None`, and remembers it
+    /// for draws that scissor themselves to put back.
+    fn restrict(&self, pass: &mut wgpu::RenderPass<'_>, need: Option<Rect>) {
+        let frame = Rect::frame(self.frame_size);
+        let [left, top, width, height] = need.map_or(frame, |need| need.intersect(frame)).scissor();
+        pass.set_scissor_rect(left, top, width, height);
+        self.pass_scissor.set([left, top, width, height]);
     }
 
     /// A bounds rectangle as a scissor for a target shrunk by the given factor.
@@ -1787,6 +1855,19 @@ impl WgpuRendererCore {
             return;
         }
 
+        // Within what the pass is scissored to, which is all of it unless only damage is drawn.
+        let [pass_left, pass_top, pass_width, pass_height] = self.pass_scissor.get();
+        let (own_left, own_top) = (left as u32, top as u32);
+        let own_right = own_left + (right - left) as u32;
+        let own_bottom = own_top + (bottom - top) as u32;
+        let left = own_left.max(pass_left);
+        let top = own_top.max(pass_top);
+        let right = own_right.min(pass_left + pass_width);
+        let bottom = own_bottom.min(pass_top + pass_height);
+        if right <= left || bottom <= top {
+            return;
+        }
+
         let texture = self.filter_bind_group(source);
         let resources = self.resources();
         pass.set_pipeline(match composite {
@@ -1797,14 +1878,9 @@ impl WgpuRendererCore {
         pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
         pass.set_bind_group(1, &instances.bind_group, &[]);
         pass.set_bind_group(2, &texture, &[]);
-        pass.set_scissor_rect(
-            left as u32,
-            top as u32,
-            (right - left) as u32,
-            (bottom - top) as u32,
-        );
+        pass.set_scissor_rect(left, top, right - left, bottom - top);
         pass.draw(0..4, instances.first_instance..instances.first_instance + 1);
-        pass.set_scissor_rect(0, 0, self.frame_size.0, self.frame_size.1);
+        pass.set_scissor_rect(pass_left, pass_top, pass_width, pass_height);
     }
 
     /// Flattens open layers in source coordinates so nested backdrops can sample their ancestors.
@@ -1841,12 +1917,12 @@ impl WgpuRendererCore {
                 size(ScaledPixels(bounds[2]), ScaledPixels(bounds[3])),
             )
         });
-        let mut pass = Self::resume_pass(
+        let mut pass = self.resume_pass(
             encoder,
             "backdrop_source",
             &target,
             wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-            &self.resources().globals_bind_group,
+            None,
         );
         for source in &sources {
             self.composite_layer(source, clip, Composite::Plain, &params, &mut pass);
@@ -1894,7 +1970,7 @@ impl WgpuRendererCore {
         clip: Option<Bounds<ScaledPixels>>,
         instance_offset: &mut u64,
     ) -> Result<wgpu::TextureView> {
-        let scratch = self.gaussian_across(encoder, source, sigma, clip, instance_offset)?;
+        let scratch = self.gaussian_across(encoder, source, sigma, clip, None, instance_offset)?;
         let down = self.write_instance_binding(
             "gaussian_down_bind_group",
             instance_offset,
@@ -1922,14 +1998,16 @@ impl WgpuRendererCore {
         Ok(settled)
     }
 
-    /// Blurs a source across into the scratch target and returns it. The pass covers the clip
-    /// grown by the kernel, since the pass down reads that far above and below it.
+    /// Blurs a source across into the scratch target, or `into` when it is given, and returns
+    /// it. The pass covers the clip grown by the kernel, since the pass down reads that far above
+    /// and below it.
     fn gaussian_across(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         source: &wgpu::TextureView,
         sigma: f32,
         clip: Option<Bounds<ScaledPixels>>,
+        into: Option<wgpu::TextureView>,
         instance_offset: &mut u64,
     ) -> Result<wgpu::TextureView> {
         let across = self.write_instance_binding(
@@ -1941,7 +2019,7 @@ impl WgpuRendererCore {
                 level: 0,
             }],
         )?;
-        let scratch = self.filter_view(FilterTarget::Scratch);
+        let scratch = into.unwrap_or_else(|| self.filter_view(FilterTarget::Scratch));
         let gaussian = self.resources().pipelines.gaussian.clone();
         let reach = (sigma * GAUSSIAN_REACH).ceil() + 1.;
         let within = clip.map(|clip| self.scissor(clip.dilate(ScaledPixels(reach)), 1));
@@ -2121,29 +2199,20 @@ impl WgpuRendererCore {
     fn prerender_layers(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
-        scene: &Scene,
-        batches: &[FrameBatch],
-        kept: &[Kept],
+        frame: &PrerenderedLayer<'_>,
+        roots: &[bool],
         composited: &mut [bool],
-        instance_bindings: &InstanceBindings,
         instance_offset: &mut u64,
     ) -> Result<Vec<Option<Prerendered>>> {
         let mut prerendered: Vec<Option<Prerendered>> =
-            (0..scene.effects.len()).map(|_| None).collect();
-        let roots: Vec<usize> = (0..kept.len())
-            .filter(|index| prerenderable(scene, kept, *index))
-            .collect();
+            (0..frame.scene.effects.len()).map(|_| None).collect();
         let mut slots = 0;
+        // A root the damage does not reach is left undrawn, and its batches draw nothing.
+        let roots = (0..roots.len()).filter(|root| roots[*root] && !frame.plan.skip[*root]);
         for root in roots {
-            let layer = PrerenderedLayer {
-                scene,
-                batches,
-                kept,
-                instance_bindings,
-            };
             let result = self.prerender_layer(
                 encoder,
-                &layer,
+                frame,
                 root,
                 0,
                 &mut slots,
@@ -2184,11 +2253,12 @@ impl WgpuRendererCore {
         instance_offset: &mut u64,
     ) -> Result<Prerendered> {
         let scene = frame.scene;
+        let plan = frame.plan;
         let mut inside = FxHashMap::default();
         for child in
             (0..scene.effects.len()).filter(|child| scene.effects[*child].parent == Some(index))
         {
-            if !matches!(frame.kept[child], Kept::Hit(_)) {
+            if !matches!(frame.kept[child], Kept::Hit(_)) && !plan.skip[child] {
                 let result = self.prerender_layer(
                     encoder,
                     frame,
@@ -2204,18 +2274,20 @@ impl WgpuRendererCore {
 
         let view = self.prerender_target(*slots);
         *slots += 1;
+        let need = plan.need[index];
         {
-            let mut pass = Self::resume_pass(
+            let mut pass = self.resume_pass(
                 encoder,
                 "prerender_pass",
                 &view,
                 wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                &self.resources().globals_bind_group,
+                need,
             );
-            for drawn in frame
+            for (batch, drawn) in frame
                 .batches
                 .iter()
-                .filter(|drawn| drawn.chain.get(depth) == Some(&index))
+                .enumerate()
+                .filter(|(_, drawn)| drawn.chain.get(depth) == Some(&index))
             {
                 // A layer inside is composited where its first batch was, in place of them all.
                 if let Some(child) = drawn.chain.get(depth + 1).copied() {
@@ -2235,6 +2307,9 @@ impl WgpuRendererCore {
                         ),
                         (_, None) => {}
                     }
+                    continue;
+                }
+                if !plan.draws(batch, need) {
                     continue;
                 }
                 self.draw_plain_batch(
@@ -2259,6 +2334,7 @@ impl WgpuRendererCore {
             instance_offset,
             frame.kept[index].fill(),
             Some(view.clone()),
+            plan.need_of(layer.parent),
         )?;
         Ok(Prerendered {
             view,
@@ -2296,16 +2372,22 @@ impl WgpuRendererCore {
     ) -> Result<()> {
         let layer = scene.effects[index];
         let clip = layer.destination_clip();
-        let params = self.write_instance_binding(
-            "kept_layer_bind_group",
-            instance_offset,
-            &[mask_params(layer, clip)],
-        )?;
+        let mut mask = mask_params(layer, clip);
+        // A narrow blur was kept blurred across only, and is blurred down on its way back.
+        let composite = match BlurPasses::for_sigma(layer.filter.blur) {
+            BlurPasses::Gaussian(sigma) => {
+                mask.pad = sigma;
+                Composite::Blurred
+            }
+            BlurPasses::Pyramid(_) => Composite::of(layer),
+        };
+        let params =
+            self.write_instance_binding("kept_layer_bind_group", instance_offset, &[mask])?;
         let reduced = self.blurred_layers[at].image.view.clone();
         self.composite_layer(
             &reduced,
             layer.destination_scissor_bounds(clip),
-            Composite::of(layer),
+            composite,
             &params,
             pass,
         );
@@ -2405,25 +2487,49 @@ impl WgpuRendererCore {
         Ok(())
     }
 
-    /// What the cache makes of the filtered layer at `index` this frame. A kept layer this frame
-    /// draws again is marked used here, before anything is claimed, so no claim can take it.
-    fn kept(&mut self, scene: &Scene, index: usize) -> Kept {
-        let Some(key) = layer_key(scene, index, self.frame_size) else {
-            return Kept::Live;
-        };
+    /// What the cache makes of each filtered layer this frame. A kept layer this frame draws
+    /// again is marked used first, before anything is claimed, so no claim can take it. Only as
+    /// many layers are filled as there is room left for: one past that would cost a texture made
+    /// and destroyed again every frame.
+    fn keep_layers(&mut self, scene: &Scene) -> Vec<Kept> {
         let frame = self.frame_count;
-        match self
-            .blurred_layers
-            .iter_mut()
-            .position(|kept| kept.key == key)
-        {
-            Some(at) => {
-                self.blurred_layers[at].frame = frame;
-                self.blurred_layers[at].used = self.frame_time;
-                Kept::Hit(at)
+        let keys: Vec<Option<u64>> = (0..scene.effects.len())
+            .map(|index| layer_key(scene, index, self.frame_size))
+            .collect();
+        let mut kept: Vec<Kept> = keys
+            .iter()
+            .map(|key| {
+                let Some(key) = key else {
+                    return Kept::Live;
+                };
+                match self
+                    .blurred_layers
+                    .iter_mut()
+                    .position(|kept| kept.key == *key)
+                {
+                    Some(at) => {
+                        self.blurred_layers[at].frame = frame;
+                        self.blurred_layers[at].used = self.frame_time;
+                        Kept::Hit(at)
+                    }
+                    None => Kept::Spill,
+                }
+            })
+            .collect();
+        let hits = kept
+            .iter()
+            .filter(|kept| matches!(kept, Kept::Hit(_)))
+            .count();
+        let mut room = BLURRED_LAYERS_KEPT.saturating_sub(hits);
+        for (kept, key) in kept.iter_mut().zip(&keys) {
+            if let (Kept::Spill, Some(key)) = (*kept, key)
+                && room > 0
+            {
+                room -= 1;
+                *kept = Kept::Fill(*key);
             }
-            None => Kept::Fill(key),
         }
+        kept
     }
 
     /// Finds an unused texture for this layer's blur or allocates one.
@@ -2578,6 +2684,7 @@ impl WgpuRenderer {
         self.is_bgr = is_bgr;
         if let Some(core) = self.core_mut() {
             core.is_bgr = is_bgr;
+            core.damage.invalidate();
         }
     }
 
@@ -2930,6 +3037,8 @@ impl WgpuRendererCore {
             instance_data_alignment,
             instance_upload: Vec::new(),
             instance_upload_start: 0,
+            uploaded: Vec::new(),
+            uploaded_start: 0,
             gpu_timer: None,
             prerender_targets: Vec::new(),
             shaders_seen: 0,
@@ -2949,6 +3058,13 @@ impl WgpuRendererCore {
             depth_texture: None,
             target_format,
             max_texture_size,
+            tracks_damage: false,
+            damage: damage::Tracker::default(),
+            cleared: None,
+            checks_damage: false,
+            checking: false,
+            checked: (0, 0),
+            pass_scissor: Cell::new([0; 4]),
         }
     }
 
@@ -2972,6 +3088,7 @@ impl WgpuRendererCore {
         // Custom shaders compiled for the old target compile again for the new one.
         self.precompiling.clear();
         self.shaders_seen = 0;
+        self.damage.invalidate();
     }
 
     fn resources_mut(&mut self) -> &mut WgpuResources {
@@ -3047,11 +3164,153 @@ impl WgpuRendererCore {
         );
 
         let overscanned = overscan != (0, 0);
-        self.record_frame(scene, target_view, target_texture, clear_color, overscanned)
+        let submission = self
+            .record_frame(scene, target_view, target_texture, clear_color, overscanned)
             .inspect_err(|_| {
                 // Queue writes are staged before encoding; flush them even if the frame fails.
                 self.resources.queue.submit(std::iter::empty());
+                // The kept copy of the frame may hold part of this one.
+                self.damage.invalidate();
+            })?;
+        if self.checks_damage
+            && matches!(
+                self.damage.last(),
+                Some(Damage::Partial(_) | Damage::Unchanged)
+            )
+            && let Err(error) = self.check_damage(scene, clear_color, overscanned)
+        {
+            log::error!("damage: cannot check the frame: {error:#}");
+        }
+        Ok(submission)
+    }
+
+    /// Draws the frame just drawn over the kept copy of the last one again whole, into a texture
+    /// of its own, and logs every pixel where the two differ. `GPUI_DAMAGE_VERIFY=1` turns it on
+    /// to check damage tracking in a running app. It waits on the GPU twice a frame.
+    fn check_damage(
+        &mut self,
+        scene: &Scene,
+        clear_color: wgpu::Color,
+        overscanned: bool,
+    ) -> Result<()> {
+        let (width, height) = self.frame_size;
+        let texture = self
+            .resources
+            .device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("damage_check"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.target_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.checking = true;
+        let drawn = self.record_frame(scene, &view, None, clear_color, overscanned);
+        self.checking = false;
+        drawn?;
+        let kept = self.frame_texture().context("the kept frame is gone")?;
+        let whole = self.read_texture(&texture)?;
+        let partial = self.read_texture(&kept)?;
+        texture.destroy();
+
+        let (mut count, mut differs) = (0usize, Rect::EMPTY);
+        for (index, (a, b)) in whole.chunks(4).zip(partial.chunks(4)).enumerate() {
+            if a != b {
+                count += 1;
+                let (x, y) = ((index as u32 % width) as i32, (index as u32 / width) as i32);
+                differs = differs.union(Rect {
+                    left: x,
+                    top: y,
+                    right: x + 1,
+                    bottom: y + 1,
+                });
+            }
+        }
+        self.checked.0 += 1;
+        if count > 0 {
+            self.checked.1 += 1;
+            log::error!(
+                "damage: {count} pixels within {differs:?} differ from a whole frame, damage {:?}",
+                self.damage.last()
+            );
+        }
+        if self.checked.0.is_multiple_of(300) {
+            log::info!(
+                "damage: {} frames checked against whole frames, {} differed",
+                self.checked.0,
+                self.checked.1
+            );
+        }
+        Ok(())
+    }
+
+    /// Reads a texture of the frame's format back, row after row with no padding. It waits for
+    /// the GPU.
+    fn read_texture(&self, texture: &wgpu::Texture) -> Result<Vec<u8>> {
+        let resources = self.resources();
+        let (width, height) = (texture.width(), texture.height());
+        let row = width * 4;
+        let padded = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = resources.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("damage_check_readback"),
+            size: u64::from(padded) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder =
+            resources
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("damage_check_encoder"),
+                });
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(height),
+                },
+            },
+            texture.size(),
+        );
+        let submission = resources.queue.submit(std::iter::once(encoder.finish()));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                sender.send(result).ok();
+            });
+        resources
+            .device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: None,
             })
+            .context("cannot wait for the readback")?;
+        receiver.recv().context("the readback was dropped")??;
+        let mapped = buffer
+            .slice(..)
+            .get_mapped_range()
+            .context("cannot read the readback")?;
+        let mut bytes = Vec::with_capacity((row * height) as usize);
+        for line in mapped.chunks(padded as usize) {
+            bytes.extend_from_slice(&line[..row as usize]);
+        }
+        drop(mapped);
+        buffer.unmap();
+        Ok(bytes)
     }
 
     fn record_frame(
@@ -3136,41 +3395,113 @@ impl WgpuRendererCore {
 
         // Layers composite into whatever they are drawn over, so only a backdrop — which samples
         // the frame itself — is worth routing the whole frame through a texture for, and an
-        // overscan, which the window has no room for.
-        let mirrored = (filtered && !scene.backdrops.is_empty()) || overscanned;
+        // overscan, which the window has no room for. A frame that draws only its damage is drawn
+        // over a kept copy of the last one, which goes the same way.
+        let backdropped = (filtered && !scene.backdrops.is_empty()) || overscanned;
+
+        self.frame_count += 1;
+        let kept: Vec<Kept> = match filtered {
+            true => self.keep_layers(scene),
+            false => Vec::new(),
+        };
+        let mut composited = vec![false; kept.len()];
+        let batches = frame_batches(scene, filtered);
+        let roots: Vec<bool> = (0..kept.len())
+            .map(|index| prerenderable(scene, &kept, index))
+            .collect();
+        let hit: Vec<bool> = kept
+            .iter()
+            .map(|kept| matches!(kept, Kept::Hit(_)))
+            .collect();
+        let unmergeable: Vec<bool> = kept
+            .iter()
+            .map(|kept| !matches!(kept, Kept::Live))
+            .collect();
+        let groups = damage::groups(
+            scene,
+            batches.iter().map(|drawn| drawn.chain.as_slice()),
+            &hit,
+            &roots,
+            &unmergeable,
+            LAYER_DEPTH,
+        );
+        let tracked = self.tracks_damage && !self.checking;
+        let plan = match tracked {
+            true => {
+                // The kept copy is the frame target, which is let go once it idles, and a frame
+                // with another clear colour shows through it differently.
+                if self.resources.filter_targets.frame.is_none()
+                    || self.cleared != Some(clear_color)
+                {
+                    self.damage.invalidate();
+                    self.cleared = Some(clear_color);
+                }
+                let whole: Vec<bool> = kept
+                    .iter()
+                    .map(|kept| matches!(kept, Kept::Fill(_)))
+                    .collect();
+                let layers = damage::layers(scene, &groups.of, &whole, &roots);
+                self.damage.plan(
+                    scene,
+                    batches
+                        .iter()
+                        .map(|drawn| (&drawn.batch, drawn.chain.as_slice())),
+                    &layers,
+                    self.frame_size,
+                    self.atlas.removals(),
+                    backdropped,
+                )
+            }
+            false => damage::Plan::whole(kept.len()),
+        };
+        if !self.checking {
+            gpui::frame_stats::record_damage(match plan.damage {
+                Damage::Whole => 1.,
+                Damage::Partial(rect) => {
+                    let frame = Rect::frame(self.frame_size).area().max(1);
+                    rect.area() as f32 / frame as f32
+                }
+                Damage::Unchanged => 0.,
+            });
+        }
+        // A frame drawn to check another is drawn straight into a texture a backdrop can sample.
+        let mirrored = !self.checking && (backdropped || plan.keep);
         let main_view = match mirrored {
             true => self.filter_view(FilterTarget::Frame),
             false => frame_view.clone(),
         };
 
-        self.frame_count += 1;
-        let kept: Vec<Kept> = match filtered {
-            true => (0..scene.effects.len())
-                .map(|index| self.kept(scene, index))
-                .collect(),
-            false => Vec::new(),
-        };
-        let mut composited = vec![false; kept.len()];
-        let batches = frame_batches(scene, filtered);
-        let prerendered = self.prerender_layers(
-            &mut encoder,
-            scene,
-            &batches,
-            &kept,
-            &mut composited,
-            &instance_bindings,
-            &mut instance_offset,
-        )?;
+        // A frame the last one already shows is only copied to the window.
+        if plan.damage != Damage::Unchanged {
+            let frame = PrerenderedLayer {
+                scene,
+                batches: &batches,
+                kept: &kept,
+                instance_bindings: &instance_bindings,
+                plan: &plan,
+            };
+            let prerendered = self.prerender_layers(
+                &mut encoder,
+                &frame,
+                &roots,
+                &mut composited,
+                &mut instance_offset,
+            )?;
 
-        {
             gpui::frame_stats::count_pass();
+            // A frame that draws only its damage loads the kept copy and clears the damage, as a
+            // whole frame clears its target.
+            let load = match plan.damage {
+                Damage::Partial(_) => wgpu::LoadOp::Load,
+                _ => wgpu::LoadOp::Clear(clear_color),
+            };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &main_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear_color),
+                        load,
                         store: wgpu::StoreOp::Store,
                     },
                     depth_slice: None,
@@ -3188,6 +3519,14 @@ impl WgpuRendererCore {
                 ..Default::default()
             });
             pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
+            self.restrict(&mut pass, plan.need_of(None));
+            if let Damage::Partial(_) = plan.damage {
+                let resources = self.resources();
+                pass.set_pipeline(&resources.pipelines.clear);
+                pass.set_blend_constant(clear_color);
+                pass.set_bind_group(1, &resources.instance_bind_groups.instances, &[]);
+                pass.draw(0..4, 0..1);
+            }
 
             if DEPTH_PREPASS {
                 self.draw_instances(
@@ -3211,47 +3550,38 @@ impl WgpuRendererCore {
             let viewport_width = self.frame_size.0 as f32;
             let viewport_height = self.frame_size.1 as f32;
             let mut quad_cursor: u32 = 0;
-            for drawn in &batches {
+            for (at, drawn) in batches.iter().enumerate() {
                 let batch = &drawn.batch;
                 // A layer drawn ahead of the frame is composited where its first batch was, in
-                // place of all of them.
+                // place of all of them. One the damage does not reach was not drawn at all.
                 if let Some(root) = drawn.chain.first().copied()
-                    && let Some(result) = prerendered[root].as_ref()
+                    && roots[root]
                 {
                     while let Some(index) = stack.pop() {
                         let layer = scene.effects[index];
                         let clip = spans.pop().unwrap_or_else(|| layer.destination_clip());
+                        if plan.skip[index] {
+                            continue;
+                        }
                         drop(pass);
-                        let (onto, blurred, params, composite) = self.close_layer(
+                        let need = plan.need_of(stack.last().copied());
+                        (pass, target) = self.close_top(
                             &mut encoder,
                             layer,
                             clip,
                             stack.len(),
                             &main_view,
-                            &mut instance_offset,
                             kept[index].fill(),
-                            None,
+                            need,
+                            &mut instance_offset,
                         )?;
-                        target = onto;
-                        pass = Self::resume_pass(
-                            &mut encoder,
-                            "layer_composite_pass",
-                            &target,
-                            wgpu::LoadOp::Load,
-                            &self.resources().globals_bind_group,
-                        );
-                        self.composite_layer(
-                            &blurred,
-                            layer.destination_scissor_bounds(clip),
-                            composite,
-                            &params,
-                            &mut pass,
-                        );
                     }
                     if let PrimitiveBatch::Quads(range) = batch {
                         quad_cursor += range.len() as u32;
                     }
-                    if !std::mem::replace(&mut composited[root], true) {
+                    if !std::mem::replace(&mut composited[root], true)
+                        && let Some(result) = prerendered[root].as_ref()
+                    {
                         self.composite_layer(
                             &result.view,
                             result.scissor,
@@ -3283,18 +3613,20 @@ impl WgpuRendererCore {
 
                 let mut merged = false;
                 while stack.len() > shared {
-                    if stack.len() == shared + 1
-                        && wanted.len() == stack.len()
-                        && let Some(open) = stack.last_mut()
-                        && let Some(span) = spans.last_mut()
-                    {
-                        let next = scene.effects[wanted[shared]];
-                        let held = scene.effects[*open];
-                        let either_kept = !matches!(kept[*open], Kept::Live)
-                            || !matches!(kept[wanted[shared]], Kept::Live);
-                        if held.can_merge_with(&next) && !either_kept {
-                            *open = wanted[shared];
-                            *span = span.union(&next.destination_clip());
+                    if stack.len() == shared + 1 && wanted.len() == stack.len() {
+                        let (open, next) = (stack[shared], wanted[shared]);
+                        debug_assert_eq!(
+                            groups.merges[at],
+                            scene.effects[open].can_merge_with(&scene.effects[next])
+                                && matches!(kept[open], Kept::Live)
+                                && matches!(kept[next], Kept::Live),
+                            "the frame merges layers as damage tracking planned"
+                        );
+                        if groups.merges[at]
+                            && let Some(span) = spans.last_mut()
+                        {
+                            stack[shared] = next;
+                            *span = span.union(&scene.effects[next].destination_clip());
                             merged = true;
                             break;
                         }
@@ -3303,33 +3635,21 @@ impl WgpuRendererCore {
                     let index = stack.pop().expect("the stack is not empty");
                     let layer = scene.effects[index];
                     let clip = spans.pop().unwrap_or_else(|| layer.destination_clip());
-
+                    if plan.skip[index] {
+                        continue;
+                    }
                     drop(pass);
-                    let (onto, blurred, params, composite) = self.close_layer(
+                    let need = plan.need_of(stack.last().copied());
+                    (pass, target) = self.close_top(
                         &mut encoder,
                         layer,
                         clip,
                         stack.len(),
                         &main_view,
-                        &mut instance_offset,
                         kept[index].fill(),
-                        None,
+                        need,
+                        &mut instance_offset,
                     )?;
-                    target = onto;
-                    pass = Self::resume_pass(
-                        &mut encoder,
-                        "layer_composite_pass",
-                        &target,
-                        wgpu::LoadOp::Load,
-                        &self.resources().globals_bind_group,
-                    );
-                    self.composite_layer(
-                        &blurred,
-                        layer.destination_scissor_bounds(clip),
-                        composite,
-                        &params,
-                        &mut pass,
-                    );
                 }
 
                 for index in wanted.iter().skip(shared + usize::from(merged)) {
@@ -3338,26 +3658,33 @@ impl WgpuRendererCore {
                     }
                     let layer = scene.effects[*index];
                     let depth = stack.len();
-                    let load = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
-
+                    stack.push(*index);
+                    spans.push(layer.destination_clip());
+                    // A layer the damage does not reach opens and closes with nothing drawn, so
+                    // the layers around it open and merge as they do in a whole frame.
+                    if plan.skip[*index] {
+                        continue;
+                    }
                     drop(pass);
                     target = self.filter_view(FilterTarget::Layer(depth));
-                    pass = Self::resume_pass(
+                    pass = self.resume_pass(
                         &mut encoder,
                         "layer_pass",
                         &target,
-                        load,
-                        &self.resources().globals_bind_group,
+                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        plan.need[*index],
                     );
-                    stack.push(*index);
-                    spans.push(layer.destination_clip());
                 }
+
+                let open = stack.last().copied();
+                let skipped = open.is_some_and(|index| plan.skip[index]);
+                let need = plan.need_of(open);
 
                 if let Some((index, at)) = hit {
                     if let PrimitiveBatch::Quads(range) = batch {
                         quad_cursor += range.len() as u32;
                     }
-                    if !std::mem::replace(&mut composited[index], true) {
+                    if !skipped && !std::mem::replace(&mut composited[index], true) {
                         self.composite_kept(scene, index, at, &mut instance_offset, &mut pass)?;
                     }
                     continue;
@@ -3385,6 +3712,10 @@ impl WgpuRendererCore {
                 if let PrimitiveBatch::Quads(range) = batch {
                     quad_cursor += range.len() as u32;
                 }
+                // Nothing this batch draws lands in what the target has to hold.
+                if skipped || !plan.draws(at, need) {
+                    continue;
+                }
 
                 let PrimitiveBatch::Backdrops(range) = batch else {
                     self.draw_plain_batch(
@@ -3406,11 +3737,19 @@ impl WgpuRendererCore {
                 // A backdrop samples the blur only within its own bounds, so the passes are
                 // scissored to the union of the batch's, grown by the kernel inside
                 // `blur_source`. Blurring the whole frame for a strip of it made every frame
-                // with a backdrop on it cost the full screen.
+                // with a backdrop on it cost the full screen. A frame that draws only its damage
+                // needs only the part of it the damage reaches.
                 let clip = backdrops
                     .iter()
                     .map(|backdrop| backdrop.bounds)
-                    .reduce(|union, bounds| union.union(&bounds));
+                    .reduce(|union, bounds| union.union(&bounds))
+                    .map(|clip| match need {
+                        Some(need) => clip.intersect(&need.bounds()),
+                        None => clip,
+                    });
+                if clip.is_some_and(|clip| clip.is_empty()) {
+                    continue;
+                }
                 drop(pass);
                 let source = self.backdrop_source(
                     &mut encoder,
@@ -3427,12 +3766,12 @@ impl WgpuRendererCore {
                     clip,
                     &mut instance_offset,
                 )?;
-                pass = Self::resume_pass(
+                pass = self.resume_pass(
                     &mut encoder,
                     "main_pass_continued",
                     &target,
                     wgpu::LoadOp::Load,
-                    &self.resources().globals_bind_group,
+                    need,
                 );
 
                 self.draw_backdrops(
@@ -3446,33 +3785,21 @@ impl WgpuRendererCore {
             while let Some(index) = stack.pop() {
                 let layer = scene.effects[index];
                 let clip = spans.pop().unwrap_or_else(|| layer.destination_clip());
-
+                if plan.skip[index] {
+                    continue;
+                }
                 drop(pass);
-                let (onto, blurred, params, composite) = self.close_layer(
+                let need = plan.need_of(stack.last().copied());
+                (pass, _) = self.close_top(
                     &mut encoder,
                     layer,
                     clip,
                     stack.len(),
                     &main_view,
-                    &mut instance_offset,
                     kept[index].fill(),
-                    None,
+                    need,
+                    &mut instance_offset,
                 )?;
-                target = onto;
-                pass = Self::resume_pass(
-                    &mut encoder,
-                    "layer_composite_pass",
-                    &target,
-                    wgpu::LoadOp::Load,
-                    &self.resources().globals_bind_group,
-                );
-                self.composite_layer(
-                    &blurred,
-                    layer.destination_scissor_bounds(clip),
-                    composite,
-                    &params,
-                    &mut pass,
-                );
             }
         }
 
@@ -3516,6 +3843,9 @@ impl WgpuRendererCore {
             .queue
             .submit(std::iter::once(encoder.finish()));
         gpui::frame_stats::record(gpui::frame_stats::Phase::Submit, submit_start);
+        if tracked {
+            self.damage.commit(plan.keep);
+        }
         self.drop_unused_blurred_layers();
         if let (Some(index), Some(timer)) = (timed, self.gpu_timer.as_mut()) {
             timer.submitted(index);
@@ -3528,9 +3858,54 @@ impl WgpuRendererCore {
         Ok(submission)
     }
 
+    /// Closes the layer on top of the frame loop's stack, `depth` deep once it is off the stack:
+    /// blurs it, resumes drawing into what it composites onto, which has to hold `need`, and
+    /// composites it there. Returns the resumed pass and its target.
+    #[allow(clippy::too_many_arguments)]
+    fn close_top<'a>(
+        &mut self,
+        encoder: &'a mut wgpu::CommandEncoder,
+        layer: LayerEffect,
+        clip: Bounds<ScaledPixels>,
+        depth: usize,
+        main_view: &wgpu::TextureView,
+        keep: Option<u64>,
+        need: Option<Rect>,
+        instance_offset: &mut u64,
+    ) -> Result<(wgpu::RenderPass<'a>, wgpu::TextureView)> {
+        let (onto, blurred, params, composite) = self.close_layer(
+            encoder,
+            layer,
+            clip,
+            depth,
+            main_view,
+            instance_offset,
+            keep,
+            None,
+            need,
+        )?;
+        let mut pass = self.resume_pass(
+            encoder,
+            "layer_composite_pass",
+            &onto,
+            wgpu::LoadOp::Load,
+            need,
+        );
+        self.composite_layer(
+            &blurred,
+            layer.destination_scissor_bounds(clip),
+            composite,
+            &params,
+            &mut pass,
+        );
+        Ok((pass, onto))
+    }
+
     /// Blurs a filtered layer that has just closed, when its filter asks for a blur, and
     /// returns the target it composites onto, the view it composites from and the parameters
-    /// of the composite. `depth` is the layer's own nesting depth.
+    /// of the composite. `depth` is the layer's own nesting depth. `need` is what the target it
+    /// composites onto has to hold, which is all the blur has to cover.
+    #[allow(clippy::too_many_arguments)]
     fn close_layer(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -3541,6 +3916,7 @@ impl WgpuRendererCore {
         instance_offset: &mut u64,
         keep: Option<u64>,
         drawn_into: Option<wgpu::TextureView>,
+        need: Option<Rect>,
     ) -> Result<(
         wgpu::TextureView,
         wgpu::TextureView,
@@ -3554,6 +3930,12 @@ impl WgpuRendererCore {
             None => main_view.clone(),
         };
         let mut mask = mask_params(layer, clip);
+        // A blur the cache keeps is drawn whole, and a transformed layer's blur is in the
+        // coordinates of its source rather than those of what it composites onto.
+        let blur_bounds = match (need, keep, layer.filter.transforms()) {
+            (Some(need), None, false) => layer.blur_bounds(clip).intersect(&need.bounds()),
+            _ => layer.blur_bounds(clip),
+        };
         // A narrow blur leaves its pass down to the composite, which saves a pass of its own.
         let folded = match BlurPasses::for_sigma(layer.filter.blur) {
             BlurPasses::Gaussian(sigma) if layer.filter.blurs() => Some(sigma),
@@ -3562,11 +3944,15 @@ impl WgpuRendererCore {
         let (blurred, composite) = match (folded, layer.filter.blurs()) {
             (Some(sigma), _) => {
                 mask.pad = sigma;
+                // A narrow blur the cache keeps is kept halfway, blurred across, and every frame
+                // that composites it finishes it on the way, as this one does.
+                let into = keep.map(|key| self.claim_blurred_layer(key));
                 let across = self.gaussian_across(
                     encoder,
                     &source,
                     sigma,
-                    Some(layer.blur_bounds(clip)),
+                    Some(blur_bounds),
+                    into,
                     instance_offset,
                 )?;
                 (across, Composite::Blurred)
@@ -3593,7 +3979,7 @@ impl WgpuRendererCore {
                     &source,
                     true,
                     layer.filter.blur,
-                    Some(layer.blur_bounds(clip)),
+                    Some(blur_bounds),
                     instance_offset,
                 )?,
                 Composite::of(layer),
@@ -3991,8 +4377,9 @@ impl WgpuRendererCore {
         self.instance_upload.extend_from_slice(data);
     }
 
-    /// Uploads the queued instance records in one `write_buffer`. Runs before the frame is
-    /// submitted and before the instance buffer is replaced.
+    /// Uploads the queued instance records that differ from what the buffer already holds, a
+    /// run of blocks per `write_buffer`. Runs before the frame is submitted and before the
+    /// instance buffer is replaced.
     fn flush_instance_upload(&mut self) {
         if self.instance_upload.is_empty() {
             return;
@@ -4002,10 +4389,21 @@ impl WgpuRendererCore {
         self.instance_upload.resize(padded as usize, 0);
         let resources = &self.resources;
         if let InstanceData::Storage(buffer) = &resources.instance_data {
-            resources
-                .queue
-                .write_buffer(buffer, self.instance_upload_start, &self.instance_upload);
+            let start = self.instance_upload_start;
+            let held: &[u8] = match self.uploaded_start == start {
+                true => &self.uploaded,
+                false => &[],
+            };
+            for run in changed_runs(&self.instance_upload, held) {
+                resources.queue.write_buffer(
+                    buffer,
+                    start + run.start as u64,
+                    &self.instance_upload[run],
+                );
+            }
         }
+        std::mem::swap(&mut self.uploaded, &mut self.instance_upload);
+        self.uploaded_start = self.instance_upload_start;
         self.instance_upload.clear();
     }
 
@@ -4253,6 +4651,8 @@ impl WgpuRendererCore {
                 }));
             self.instance_data_capacity = capacity;
         }
+        // A new buffer holds nothing the next upload can leave out.
+        self.uploaded.clear();
         let resources = &mut self.resources;
         resources.instance_bind_groups = Self::create_instance_bind_groups(
             &resources.device,
@@ -4512,6 +4912,21 @@ impl WgpuHeadlessRenderer {
         Self::with_alpha_mode(wgpu::CompositeAlphaMode::PreMultiplied)
     }
 
+    /// A renderer that draws each frame over a kept copy of the last, redrawing only what
+    /// changed, as a window's does.
+    #[cfg(test)]
+    pub(crate) fn tracking_damage() -> anyhow::Result<Self> {
+        let mut renderer = Self::new()?;
+        renderer.core.tracks_damage = true;
+        Ok(renderer)
+    }
+
+    /// What the last frame drew.
+    #[cfg(test)]
+    pub(crate) fn last_damage(&self) -> Option<Damage> {
+        self.core.damage.last()
+    }
+
     fn with_alpha_mode(alpha_mode: wgpu::CompositeAlphaMode) -> anyhow::Result<Self> {
         let (context, target_format) = WgpuContext::new_headless()?;
         // The device may be shared with earlier renderers; observe only errors raised from
@@ -4768,6 +5183,8 @@ struct PrerenderedLayer<'a> {
     batches: &'a [FrameBatch],
     kept: &'a [Kept],
     instance_bindings: &'a InstanceBindings,
+    /// What the frame draws of each layer.
+    plan: &'a damage::Plan,
 }
 
 /// A layer drawn ahead of the frame, left to composite where the frame reaches it.
@@ -4853,6 +5270,9 @@ enum Kept {
     Fill(u64),
     /// Composited from the kept layer at this index of `blurred_layers`.
     Hit(usize),
+    /// One the cache would keep but has no room for this frame. It is drawn as every frame draws
+    /// it, but alone, as a kept layer is, so it looks the same whether or not it was kept.
+    Spill,
 }
 
 impl Kept {
@@ -4860,21 +5280,37 @@ impl Kept {
     fn fill(self) -> Option<u64> {
         match self {
             Self::Fill(key) => Some(key),
-            Self::Live | Self::Hit(_) => None,
+            Self::Live | Self::Hit(_) | Self::Spill => None,
         }
     }
 }
 
 /// What a filtered layer draws, under its blur and clip, for the cache to recognise it by in a
-/// later frame. `None` for a layer the cache does not keep: one that is not a wide blur, holds
-/// another layer, a backdrop or anything drawn from outside the scene, such as a custom shader.
+/// later frame. `None` for a layer the cache does not keep: one that does not blur, holds another
+/// layer, a backdrop or anything drawn from outside the scene, such as a custom shader.
+///
+/// A narrow blur is kept only when neither it nor the layer around it has a neighbour it could
+/// share a target with. A kept layer never shares one, and a layer composited from the cache is
+/// not opened, which lets the layer around it share one where it could not before. Either would
+/// change what the frame looks like.
 fn layer_key(scene: &Scene, index: usize, frame_size: (u32, u32)) -> Option<u64> {
     let layer = &scene.effects[index];
     let wide = matches!(
         BlurPasses::for_sigma(layer.filter.blur),
         BlurPasses::Pyramid(_)
     );
-    if !layer.filter.blurs() || !wide {
+    if !layer.filter.blurs() {
+        return None;
+    }
+    let partnered = |index: usize| {
+        let layer = &scene.effects[index];
+        scene.effects.iter().enumerate().any(|(other, effect)| {
+            other != index
+                && effect.parent == layer.parent
+                && (layer.can_merge_with(effect) || effect.can_merge_with(layer))
+        })
+    };
+    if !wide && (partnered(index) || layer.parent.is_some_and(partnered)) {
         return None;
     }
     if scene
@@ -5002,6 +5438,32 @@ fn mask_params(layer: LayerEffect, destination_span: Bounds<ScaledPixels>) -> Ma
         corner_smoothing: layer.filter.corner_smoothing,
         opacity: layer.filter.opacity,
     }
+}
+
+/// The size of the blocks instance records are compared and uploaded in.
+const UPLOAD_BLOCK: usize = 4096;
+
+/// How many unchanged blocks a run of changed ones takes in rather than ending, since every
+/// `write_buffer` stages a buffer of its own.
+const UPLOAD_GAP: usize = 4;
+
+/// The byte ranges of `new` to upload over a buffer that holds `held`: whole blocks that differ
+/// from it or reach past it, joined into runs across short gaps. Every range starts and ends on a
+/// multiple of four bytes, as `new` does.
+fn changed_runs(new: &[u8], held: &[u8]) -> Vec<Range<usize>> {
+    let mut runs: Vec<Range<usize>> = Vec::new();
+    for (block, bytes) in new.chunks(UPLOAD_BLOCK).enumerate() {
+        let start = block * UPLOAD_BLOCK;
+        let end = start + bytes.len();
+        if held.get(start..end) == Some(bytes) {
+            continue;
+        }
+        match runs.last_mut() {
+            Some(run) if start - run.end <= UPLOAD_GAP * UPLOAD_BLOCK => run.end = end,
+            _ => runs.push(start..end),
+        }
+    }
+    runs
 }
 
 /// A frame size divided by `shrink` and rounded up, so a blur level covers the whole frame.

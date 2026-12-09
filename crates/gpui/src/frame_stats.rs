@@ -60,7 +60,7 @@ const PHASES: usize = 12;
 const COLUMNS: &str = "t_ms src drew presented tick_us callbacks_us render_us layout_us \
                        prepaint_us paint_us finish_us acquire_us encode_us queue_present_us \
                        present_other_us gap_us \
-                       submit_us passes";
+                       submit_us passes damage_pct";
 
 static RECORDER: LazyLock<Option<Mutex<Recorder>>> = LazyLock::new(|| {
     let path = std::env::var_os(ENV_VAR)?;
@@ -111,6 +111,8 @@ struct Frame {
     gap: Option<Duration>,
     /// Render passes the renderer began.
     passes: u32,
+    /// The share of the frame the renderer drew again, in percent, or 100 for a frame drawn whole.
+    damage: Option<f32>,
 }
 
 /// Counters for the one-second summary line.
@@ -238,6 +240,19 @@ pub fn count_pass() {
     }
 }
 
+/// Records the share of the frame, from 0 to 1, the renderer drew again rather than kept from the
+/// frame before.
+#[inline]
+pub fn record_damage(share: f32) {
+    if let Some(recorder) = recorder() {
+        recorder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .frame
+            .damage = Some(share);
+    }
+}
+
 /// Marks that the renderer handed an image to the compositor during the current tick.
 #[inline]
 pub fn mark_presented() {
@@ -269,7 +284,7 @@ impl Recorder {
         let gap = frame.gap.map_or(0, |gap| gap.as_micros() as u64);
         let _ = writeln!(
             self.out,
-            "F {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+            "F {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {:.1}",
             (now - self.epoch).as_millis(),
             match frame.native {
                 true => "n",
@@ -291,6 +306,7 @@ impl Recorder {
             gap,
             us(Phase::Submit),
             frame.passes,
+            frame.damage.map_or(100., |share| share * 100.),
         );
 
         let second = &mut self.second;

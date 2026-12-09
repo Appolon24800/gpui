@@ -1800,6 +1800,13 @@ fn fs_pyramid_up(input: BlurVarying) -> @location(0) vec4<f32> {
     return pyramid_taps(input.position.xy * 0.5, vec2<f32>(0.5), blur_extent(blur.level));
 }
 
+// Clears the damaged part of the kept frame, scissored to it, before the damage is drawn again.
+// The pipeline blends this by the clear colour set as the blend constant, which it writes.
+@fragment
+fn fs_clear(input: BlurVarying) -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0);
+}
+
 // Copies the frame into the window texel for texel. The frame can be larger than the window by
 // the overscan past its right and bottom edges, which the copy leaves behind.
 @fragment

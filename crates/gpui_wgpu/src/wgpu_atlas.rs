@@ -29,6 +29,8 @@ struct WgpuAtlasTextures {
     color_texture_format: wgpu::TextureFormat,
     storage: WgpuAtlasStorage,
     next_texture_generation: u64,
+    /// Counts removals and clears, after which a tile a scene still names may hold other pixels.
+    removals: u64,
 }
 
 pub struct WgpuTextureInfo {
@@ -51,6 +53,7 @@ impl WgpuAtlas {
             color_texture_format,
             storage: WgpuAtlasStorage::default(),
             next_texture_generation: 0,
+            removals: 0,
         })))
     }
 
@@ -80,7 +83,14 @@ impl WgpuAtlas {
     pub fn clear(&self) {
         self.0.lock().clear(|textures| {
             textures.storage = WgpuAtlasStorage::default();
+            textures.removals += 1;
         });
+    }
+
+    /// How many times a tile has been removed or the atlas cleared. A frame drawn after this
+    /// changes cannot trust that a sprite naming the same tile shows the same pixels.
+    pub fn removals(&self) -> u64 {
+        self.0.lock().backend.removals
     }
 
     /// Handles device lost by clearing all textures and cached tiles.
@@ -91,6 +101,7 @@ impl WgpuAtlas {
             textures.queue = context.queue.clone();
             textures.color_texture_format = context.color_texture_format();
             textures.storage = WgpuAtlasStorage::default();
+            textures.removals += 1;
         });
     }
 }
@@ -122,6 +133,7 @@ impl AtlasBackend for WgpuAtlasTextures {
     }
 
     fn remove(&mut self, tile: AtlasTile) {
+        self.removals += 1;
         let id = tile.texture_id;
         let Some(texture_slot) = self.storage[id.kind].textures.get_mut(id.index as usize) else {
             return;
