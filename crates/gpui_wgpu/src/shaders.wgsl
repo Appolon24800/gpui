@@ -1957,45 +1957,36 @@ fn gaussian_sum(
 }
 
 // What a pass over the whole target reads. The vertex shader loads the pass's `Blur` once and
-// works out from it what every pixel would otherwise repeat; see `vs_mask` for why.
+// works out the gaussian's weights from it; see `vs_mask` for why. It reads no texture, since
+// the clear and the copy to the window run through it without one bound.
 struct BlurVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
-    // Where the pixel lies along the blur, in texels of the texture it reads.
-    @location(1) axis: f32,
-    // The step from a texel to the next along the blur, in texture coordinates, and how many
-    // texels of the texture hold the frame along the blur.
-    @location(2) @interpolate(flat) texel_limit: vec3<f32>,
+    // The blur's direction, and how many texels of the texture hold the frame along it.
+    @location(1) @interpolate(flat) direction_limit: vec3<f32>,
+    @location(2) @interpolate(flat) extent: vec2<f32>,
     @location(3) @interpolate(flat) pairs_first: vec4<f32>,
     @location(4) @interpolate(flat) pairs_second: vec4<f32>,
     @location(5) @interpolate(flat) pairs_third: vec4<f32>,
     @location(6) @interpolate(flat) pairs_centre: vec2<f32>,
-    // How many texels of the texture hold the frame on each axis, and the reciprocal of the
-    // texture's size.
-    @location(7) @interpolate(flat) extent: vec2<f32>,
-    @location(8) @interpolate(flat) inverse: vec2<f32>,
 }
 
 @vertex
 fn vs_blur(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> BlurVarying {
     let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
     let blur = load_blur(instance_id);
-    let size = vec2<f32>(textureDimensions(t_sprite));
     let extent = blur_extent(blur.level);
-    let sigma = max(blur.radius, 0.0001);
-    let pairs = gaussian_pairs(sigma);
+    let pairs = gaussian_pairs(max(blur.radius, 0.0001));
 
     var out = BlurVarying();
     out.position = vec4<f32>(unit_vertex.x * 2.0 - 1.0, 1.0 - unit_vertex.y * 2.0, 0.0, 1.0);
     out.uv = unit_vertex;
-    out.axis = dot(unit_vertex * size, blur.direction);
-    out.texel_limit = vec3<f32>(blur.direction / size, dot(extent, blur.direction));
+    out.direction_limit = vec3<f32>(blur.direction, dot(extent, blur.direction));
+    out.extent = extent;
     out.pairs_first = pairs.first;
     out.pairs_second = pairs.second;
     out.pairs_third = pairs.third;
     out.pairs_centre = pairs.centre_reach;
-    out.extent = extent;
-    out.inverse = 1.0 / size;
     return out;
 }
 
@@ -2024,22 +2015,26 @@ fn blur_along(at: f32, limit: f32) -> f32 {
 // centres along the blur.
 @fragment
 fn fs_gaussian(input: BlurVarying) -> @location(0) vec4<f32> {
+    let size = vec2<f32>(textureDimensions(t_sprite));
+    let direction = input.direction_limit.xy;
     return gaussian_sum(
         input.uv,
-        input.texel_limit.xy,
-        input.axis,
-        input.texel_limit.z,
+        direction / size,
+        dot(input.uv * size, direction),
+        input.direction_limit.z,
         GaussPairs(input.pairs_first, input.pairs_second, input.pairs_third, input.pairs_centre),
         true,
     );
 }
 
 // Four taps at `centre` plus each of `offsets` and their mirror images, in texels of the texture
-// read, which has `inverse` as the reciprocal of its size. Each tap is weighed by how much of its
-// texel wide footprint falls within `extent`, unless all four lie inside it outright, which is
-// every texel away from the frame's edge: the pyramid passes run over whole levels of the frame,
-// so the weighing is kept for the few texels that need it.
-fn pyramid_taps(centre: vec2<f32>, offset: vec2<f32>, extent: vec2<f32>, inverse: vec2<f32>) -> vec4<f32> {
+// read. Each tap is weighed by how much of its texel wide footprint falls within `extent`, unless
+// all four lie inside it outright, which is every texel away from the frame's edge: the pyramid
+// passes run over whole levels of the frame, so the weighing is kept for the few texels that
+// need it.
+fn pyramid_taps(centre: vec2<f32>, offset: vec2<f32>, extent: vec2<f32>) -> vec4<f32> {
+    let size = vec2<f32>(textureDimensions(t_sprite));
+    let inverse = 1.0 / size;
     if (all(centre - offset >= vec2<f32>(0.5)) && all(centre + offset <= extent - vec2<f32>(0.5))) {
         let corner = offset * inverse;
         let middle = centre * inverse;
@@ -2049,7 +2044,6 @@ fn pyramid_taps(centre: vec2<f32>, offset: vec2<f32>, extent: vec2<f32>, inverse
             + textureSample(t_sprite, s_sprite, middle + corner));
     }
 
-    let size = vec2<f32>(textureDimensions(t_sprite));
     var total = vec4<f32>(0.0);
     var weight = 0.0;
     for (var i = 0u; i < 4u; i++) {
@@ -2067,7 +2061,7 @@ fn pyramid_taps(centre: vec2<f32>, offset: vec2<f32>, extent: vec2<f32>, inverse
 // under it.
 @fragment
 fn fs_pyramid_down(input: BlurVarying) -> @location(0) vec4<f32> {
-    return pyramid_taps(input.position.xy * 2.0, vec2<f32>(1.0), input.extent, input.inverse);
+    return pyramid_taps(input.position.xy * 2.0, vec2<f32>(1.0), input.extent);
 }
 
 // Doubles the level it reads, back towards full size. Four bilinear taps half a texel out on
@@ -2075,7 +2069,7 @@ fn fs_pyramid_down(input: BlurVarying) -> @location(0) vec4<f32> {
 // tent alone leaves at every texel of the level below and keeps its grid from showing.
 @fragment
 fn fs_pyramid_up(input: BlurVarying) -> @location(0) vec4<f32> {
-    return pyramid_taps(input.position.xy * 0.5, vec2<f32>(0.5), input.extent, input.inverse);
+    return pyramid_taps(input.position.xy * 0.5, vec2<f32>(0.5), input.extent);
 }
 
 // Clears the damaged part of the kept frame, scissored to it, before the damage is drawn again.
