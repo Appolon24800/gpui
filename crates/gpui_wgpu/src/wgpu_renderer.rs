@@ -525,10 +525,12 @@ impl GpuTimer {
     }
 }
 
-/// A blurred layer kept from an earlier frame. A frame that draws the same layer again, the same
-/// primitives under the same blur and clip, composites this instead of drawing the layer offscreen
-/// and blurring it, which spares it every pass the layer costs. A sheet of lyrics whose verses
-/// are each blurred by their own amount redraws only the verse being sung.
+/// A layer kept from an earlier frame, blurred or, when the frame holds it, as it was drawn. A
+/// frame that draws the same layer again, the same primitives under the same blur and clip,
+/// composites this instead of drawing the layer offscreen and blurring it, which spares it every
+/// pass the layer costs. A sheet of lyrics whose verses are each blurred by their own amount
+/// redraws only the verse being sung, and a field that steps a few times a second is drawn only
+/// on the frames it steps.
 struct BlurredLayer {
     /// A hash of what the layer drew, its blur and where it was clipped.
     key: u64,
@@ -2288,8 +2290,22 @@ impl WgpuRendererCore {
             }
         }
 
-        let view = self.prerender_target(*slots);
-        *slots += 1;
+        // A layer the cache keeps without blurring is drawn straight into the texture the cache
+        // holds for it, since nothing after this pass moves it there.
+        let kept_view = match frame.kept[index] {
+            Kept::Fill(key) if !scene.effects[index].filter.blurs() => {
+                Some(self.claim_blurred_layer(key))
+            }
+            _ => None,
+        };
+        let view = match kept_view {
+            Some(view) => view,
+            None => {
+                let view = self.prerender_target(*slots);
+                *slots += 1;
+                view
+            }
+        };
         let need = plan.need[index];
         {
             let mut pass = self.resume_pass(
@@ -2391,6 +2407,7 @@ impl WgpuRendererCore {
         let mut mask = mask_params(layer, clip);
         // A narrow blur was kept blurred across only, and is blurred down on its way back.
         let composite = match BlurPasses::for_sigma(layer.filter.blur) {
+            _ if !layer.filter.blurs() => Composite::of(layer),
             BlurPasses::Gaussian(sigma) => {
                 mask.pad = sigma;
                 Composite::Blurred
@@ -5309,8 +5326,14 @@ impl Kept {
 }
 
 /// What a filtered layer draws, under its blur and clip, for the cache to recognise it by in a
-/// later frame. `None` for a layer the cache does not keep: one that does not blur, holds another
-/// layer, a backdrop or anything drawn from outside the scene, such as a custom shader.
+/// later frame. `None` for a layer the cache does not keep: one that holds another layer, a
+/// backdrop or a path, whose tiles index into buffers that change from frame to frame.
+///
+/// A layer that does not blur is kept only when the frame itself holds it, since it is then
+/// drawn ahead of the frame into a texture of its own; inside another layer it would be drawn
+/// into a target the next layer reuses. Such a layer is worth keeping for what it costs to draw
+/// again, an animated field that only steps a few times a second, while every frame around it
+/// moves.
 ///
 /// A narrow blur is kept only when neither it nor the layer around it has a neighbour it could
 /// share a target with. A kept layer never shares one, and a layer composited from the cache is
@@ -5318,11 +5341,13 @@ impl Kept {
 /// change what the frame looks like.
 fn layer_key(scene: &Scene, index: usize, frame_size: (u32, u32)) -> Option<u64> {
     let layer = &scene.effects[index];
-    let wide = matches!(
-        BlurPasses::for_sigma(layer.filter.blur),
-        BlurPasses::Pyramid(_)
-    );
-    if !layer.filter.blurs() {
+    let blurred = layer.filter.blurs();
+    let wide = blurred
+        && matches!(
+            BlurPasses::for_sigma(layer.filter.blur),
+            BlurPasses::Pyramid(_)
+        );
+    if !blurred && layer.parent.is_some() {
         return None;
     }
     let partnered = |index: usize| {
@@ -5333,7 +5358,7 @@ fn layer_key(scene: &Scene, index: usize, frame_size: (u32, u32)) -> Option<u64>
                 && (layer.can_merge_with(effect) || effect.can_merge_with(layer))
         })
     };
-    if !wide && (partnered(index) || layer.parent.is_some_and(partnered)) {
+    if blurred && !wide && (partnered(index) || layer.parent.is_some_and(partnered)) {
         return None;
     }
     if scene
@@ -5345,7 +5370,6 @@ fn layer_key(scene: &Scene, index: usize, frame_size: (u32, u32)) -> Option<u64>
     }
     let orders = layer.start..layer.end;
     let foreign = !within(&scene.backdrops, &orders, |item| item.order).is_empty()
-        || !within(&scene.shaders, &orders, |item| item.order).is_empty()
         || (0..scene.paths.len()).any(|path| {
             orders.contains(&scene.batch_order(&PrimitiveBatch::Paths(path..path + 1)))
         })
@@ -5385,6 +5409,9 @@ fn layer_key(scene: &Scene, index: usize, frame_size: (u32, u32)) -> Option<u64>
     hash_drawn(&mut hasher, subpixel);
     let polychrome = within(&scene.polychrome_sprites, &orders, |item| item.order);
     hash_drawn(&mut hasher, polychrome);
+    // A custom shader reads nothing outside its instance, so two that match draw the same.
+    let shaders = within(&scene.shaders, &orders, |item| item.order);
+    hash_drawn(&mut hasher, shaders);
     Some(hasher.finish())
 }
 
