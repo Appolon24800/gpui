@@ -107,6 +107,9 @@ const SQUIRCLE_REACH: f32 = 0.528665;
 const GRAYSCALE_FACTORS: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
 
 const SIMPLE_PRIMITIVE_FLAG: u32 = 0x80000000u;
+/// Marks a quad with rounded corners, a solid fill and no border, which its fragment shader
+/// draws from its varyings alone.
+const ROUNDED_PRIMITIVE_FLAG: u32 = 0x40000000u;
 
 struct Bounds {
     origin: vec2<f32>,
@@ -616,6 +619,10 @@ struct QuadVarying {
     @location(2) @interpolate(flat) background_color0: vec4<f32>,
     @location(3) @interpolate(flat) background_color1: vec4<f32>,
     @location(4) @interpolate(flat) background_tag: u32,
+    // The quad's bounds, corner radii and corner smoothing, for a rounded solid one.
+    @location(5) @interpolate(flat) bounds: vec4<f32>,
+    @location(6) @interpolate(flat) corner_radii: vec4<f32>,
+    @location(7) @interpolate(flat) corner_smoothing: f32,
 }
 
 @vertex
@@ -639,7 +646,17 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
     // the grid fills every pixel it draws.
     let on_grid = all(cover.origin == quad.bounds.origin) && all(cover.size == quad.bounds.size);
     let simple = !is_shaped(quad) && quad.background.tag == 0u && on_grid;
-    out.quad_id = instance_id | select(0u, SIMPLE_PRIMITIVE_FLAG, simple);
+    // A rounded quad with a solid fill and no border needs its shape and nothing else a pixel
+    // could not be handed up front, which on the tile based GPUs of phones is several times
+    // cheaper than reading the quad back in every fragment.
+    let rounded = has_rounded_corners(quad.corner_radii) && !has_border(quad.border_widths)
+        && quad.background.tag == 0u;
+    out.quad_id = instance_id | select(0u, SIMPLE_PRIMITIVE_FLAG, simple)
+        | select(0u, ROUNDED_PRIMITIVE_FLAG, rounded);
+    out.bounds = vec4<f32>(quad.bounds.origin, quad.bounds.size);
+    out.corner_radii = vec4<f32>(quad.corner_radii.top_left, quad.corner_radii.top_right,
+        quad.corner_radii.bottom_right, quad.corner_radii.bottom_left);
+    out.corner_smoothing = quad.corner_smoothing;
     let background = prepare_background(quad.background);
     out.background_color0 = background.color0;
     out.background_color1 = background.color1;
@@ -651,6 +668,15 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
 fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
     if ((input.quad_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
         return blend_color(input.background_color0, 1.0);
+    }
+    if ((input.quad_id & ROUNDED_PRIMITIVE_FLAG) != 0u) {
+        // What the general path below comes to for a quad without a border: its fill, by how
+        // much of the pixel the shape leaves uncovered.
+        let bounds = bounds_of(input.bounds);
+        let coverage = pixel_coverage(input.position.xy, bounds);
+        let distance = quad_sdf(input.position.xy, bounds, corners_of(input.corner_radii),
+            input.corner_smoothing);
+        return blend_color(input.background_color0, min(coverage, saturate(0.5 - distance)));
     }
 
     let quad = load_quad(input.quad_id);
@@ -1081,14 +1107,26 @@ struct Shadow {
     element_corner_radii: Corners,
 }
 
+// The vertex shader reads the shadow once per vertex and hands on what its pixels need, see
+// `vs_mask` for why.
 struct ShadowVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) @interpolate(flat) color: vec4<f32>,
-    @location(1) @interpolate(flat) shadow_id: u32,
+    // What the shadow's shape comes to: 0 for nothing, 1 for a sharp edge and 2 for a blur. And
+    // 1 for an inset shadow, which the element clips to its inside.
+    @location(1) @interpolate(flat) kind_inset: vec2<f32>,
     @location(2) @interpolate(flat) blur_shape: vec4<f32>,
     @location(3) @interpolate(flat) blur_r1: vec4<f32>,
     @location(4) @interpolate(flat) blur_exponent: vec4<f32>,
     @location(5) @interpolate(flat) blur_scale: vec4<f32>,
+    // The bounds and corner radii of the shape, and its centre, which the blur is measured from.
+    @location(6) @interpolate(flat) shape: vec4<f32>,
+    @location(7) @interpolate(flat) shape_radii: vec4<f32>,
+    @location(8) @interpolate(flat) center: vec2<f32>,
+    // The element that clips the shadow.
+    @location(9) @interpolate(flat) element: vec4<f32>,
+    @location(10) @interpolate(flat) element_radii: vec4<f32>,
+    @location(11) @interpolate(flat) element_smoothing: f32,
 }
 
 struct PreparedBlurredRoundedRect {
@@ -1172,46 +1210,53 @@ fn vs_shadow(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) ins
     let clipped = clip_to_mask(unit_vertex, shadow.bounds, shadow.content_mask);
     out.position = to_device_position_impl(clipped.position);
     out.color = hsla_to_rgba(shadow.color);
-    out.shadow_id = instance_id;
+    let kind = select(select(2.0, 1.0, shadow.blur_radius == 0.0), 0.0,
+        shadow.shape_bounds.size.x <= 0.0 || shadow.shape_bounds.size.y <= 0.0);
+    out.kind_inset = vec2<f32>(kind, f32(shadow.inset));
     let blur = prepare_blurred_rounded_rect(shadow.shape_bounds.size, shadow.shape_corner_radii,
                                             shadow.blur_radius);
     out.blur_shape = blur.shape;
     out.blur_r1 = blur.r1;
     out.blur_exponent = blur.exponent;
     out.blur_scale = blur.scale;
+    out.shape = vec4<f32>(shadow.shape_bounds.origin, shadow.shape_bounds.size);
+    out.shape_radii = vec4<f32>(shadow.shape_corner_radii.top_left,
+        shadow.shape_corner_radii.top_right, shadow.shape_corner_radii.bottom_right,
+        shadow.shape_corner_radii.bottom_left);
+    out.center = shadow.shape_bounds.origin + shadow.shape_bounds.size / 2.0;
+    out.element = vec4<f32>(shadow.element_bounds.origin, shadow.element_bounds.size);
+    out.element_radii = vec4<f32>(shadow.element_corner_radii.top_left,
+        shadow.element_corner_radii.top_right, shadow.element_corner_radii.bottom_right,
+        shadow.element_corner_radii.bottom_left);
+    out.element_smoothing = shadow.element_corner_smoothing;
     return out;
 }
 
 @fragment
 fn fs_shadow(input: ShadowVarying) -> @location(0) vec4<f32> {
-    let shadow = load_shadow(input.shadow_id);
-
+    let kind = input.kind_inset.x;
     var alpha: f32;
-    if (shadow.shape_bounds.size.x <= 0.0 || shadow.shape_bounds.size.y <= 0.0) {
+    if (kind < 0.5) {
         alpha = 0.0;
-    } else if (shadow.blur_radius == 0.0) {
-        let distance = quad_sdf(input.position.xy, shadow.shape_bounds, shadow.shape_corner_radii,
-            0.0);
+    } else if (kind < 1.5) {
+        let distance = quad_sdf(input.position.xy, bounds_of(input.shape),
+            corners_of(input.shape_radii), 0.0);
         alpha = saturate(0.5 - distance);
     } else {
-        let center = shadow.shape_bounds.origin + shadow.shape_bounds.size / 2.0;
         let blur = PreparedBlurredRoundedRect(input.blur_shape, input.blur_r1,
                                               input.blur_exponent, input.blur_scale);
-        alpha = blurred_rounded_rect(input.position.xy - center, blur);
+        alpha = blurred_rounded_rect(input.position.xy - input.center, blur);
     }
 
-    if (shadow.inset != 0u) {
+    let element_distance = quad_sdf(input.position.xy, bounds_of(input.element),
+        corners_of(input.element_radii), input.element_smoothing);
+    if (input.kind_inset.y > 0.5) {
         // The inset shadow is the complement of the (blurred) hole rect, clipped to the element.
         // `saturate(0.5 - d)` gives a 1-pixel antialiased edge: d <= -0.5 -> 1, d >= 0.5 -> 0.
-        alpha = 1.0 - alpha;
-        let element_distance = quad_sdf(input.position.xy, shadow.element_bounds,
-                                        shadow.element_corner_radii, shadow.element_corner_smoothing);
-        alpha *= saturate(0.5 - element_distance);
+        alpha = (1.0 - alpha) * saturate(0.5 - element_distance);
     } else {
         // A drop shadow is clipped to outside the element, the way CSS draws one, so an
         // element with a translucent fill never shows its own shadow through it.
-        let element_distance = quad_sdf(input.position.xy, shadow.element_bounds,
-                                        shadow.element_corner_radii, shadow.element_corner_smoothing);
         alpha *= saturate(0.5 + element_distance);
     }
 
