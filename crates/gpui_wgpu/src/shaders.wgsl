@@ -1706,23 +1706,240 @@ struct Blur {
     level: u32,
 }
 
+// A gaussian's taps paired the way a fragment samples them: a pair of neighbouring taps is one
+// bilinear fetch placed between their texels by their weights, which halves the fetches of a
+// plain gaussian. The kernel reaches no further than the twelfth tap: a wider blur goes through
+// the pyramid.
+struct GaussPairs {
+    // What the first two pairs weigh, and where in texels each is sampled: the taps 1 and 2,
+    // then 3 and 4.
+    first: vec4<f32>,
+    // The taps 5 and 6, then 7 and 8.
+    second: vec4<f32>,
+    // The taps 9 and 10, then 11 and 12.
+    third: vec4<f32>,
+    // What the centre weighs, and how far the kernel reaches in texels.
+    centre_reach: vec2<f32>,
+}
+
+// The weight of the tap `tap` texels out of a gaussian of standard deviation `sigma`, or none
+// for a tap past its reach.
+fn gaussian_weight(sigma: f32, spread: f32, reach: f32, tap: f32) -> f32 {
+    return select(0.0, exp(-tap * tap / spread), tap <= reach);
+}
+
+// The pairs of a gaussian of standard deviation `sigma`, each weight divided by the sum of them
+// all with the centre's. The vertex shader works them out once for a whole pass: an exponential
+// for every tap in every pixel was much of what a blur pass cost on the GPUs of phones.
+fn gaussian_pairs(sigma: f32) -> GaussPairs {
+    let spread = 2.0 * sigma * sigma;
+    let reach = min(ceil(sigma * 3.0), 12.0);
+    var pairs: array<vec2<f32>, 6>;
+    var sum = 1.0;
+    for (var pair = 0u; pair < 6u; pair = pair + 1u) {
+        let inner = f32(pair * 2u + 1u);
+        let outer = inner + 1.0;
+        let inner_weight = gaussian_weight(sigma, spread, reach, inner);
+        let outer_weight = gaussian_weight(sigma, spread, reach, outer);
+        let total = inner_weight + outer_weight;
+        pairs[pair] = vec2<f32>(
+            total,
+            (inner * inner_weight + outer * outer_weight) / max(total, 0.0001),
+        );
+        sum += 2.0 * total;
+    }
+    return GaussPairs(
+        vec4<f32>(pairs[0].x / sum, pairs[0].y, pairs[1].x / sum, pairs[1].y),
+        vec4<f32>(pairs[2].x / sum, pairs[2].y, pairs[3].x / sum, pairs[3].y),
+        vec4<f32>(pairs[4].x / sum, pairs[4].y, pairs[5].x / sum, pairs[5].y),
+        vec2<f32>(1.0 / sum, reach),
+    );
+}
+
+// The weights of the two taps of a pair whose inner tap is `inner`: the pair's weight, split
+// where the pair is sampled.
+fn gaussian_split(pair: vec2<f32>, inner: f32) -> vec2<f32> {
+    return vec2<f32>(pair.x * (inner + 1.0 - pair.y), pair.x * (pair.y - inner));
+}
+
+// Adds to `total` the tap `tap` texels out on either side of `uv`, each weighed by `mass` and,
+// for a pixel whose kernel reaches past the frame's edge, by how much of the tap lies inside
+// the frame, and adds what it kept of `mass` to `kept`.
+fn gaussian_tap(
+    total: ptr<function, vec4<f32>>,
+    kept: ptr<function, f32>,
+    uv: vec2<f32>,
+    texel: vec2<f32>,
+    tap: f32,
+    mass: f32,
+    axis: f32,
+    limit: f32,
+    edged: bool,
+) {
+    if (edged) {
+        let below = mass * blur_along(axis + tap, limit);
+        let above = mass * blur_along(axis - tap, limit);
+        *total += below * textureSample(t_sprite, s_sprite, uv + texel * tap)
+            + above * textureSample(t_sprite, s_sprite, uv - texel * tap);
+        *kept += below + above;
+    } else {
+        *total += mass * (textureSample(t_sprite, s_sprite, uv + texel * tap)
+            + textureSample(t_sprite, s_sprite, uv - texel * tap));
+        *kept += 2.0 * mass;
+    }
+}
+
+// Adds to `total` a pair of taps weighed by `weight` together and sampled `offset` texels out
+// on either side of `uv`, and what it kept of `weight` to `kept`.
+fn gaussian_pair(
+    total: ptr<function, vec4<f32>>,
+    kept: ptr<function, f32>,
+    uv: vec2<f32>,
+    texel: vec2<f32>,
+    weight: f32,
+    offset: f32,
+) {
+    *total += weight * (textureSample(t_sprite, s_sprite, uv + texel * offset)
+        + textureSample(t_sprite, s_sprite, uv - texel * offset));
+    *kept += 2.0 * weight;
+}
+
+// A gaussian of `pairs` along `texel` over `uv`, which lies `axis` texels along the blur within
+// the `limit` texels of the frame, with every tap sampled on its own.
+fn gaussian_alone(uv: vec2<f32>, texel: vec2<f32>, axis: f32, limit: f32, pairs: GaussPairs) -> vec4<f32> {
+    let reach = pairs.centre_reach.y;
+    // A tap whose texel wide footprint lies past the frame's edge drops out, and the pass
+    // divides by what it kept.
+    let edged = axis < reach + 0.5 || axis > limit - reach - 0.5;
+    let own = select(1.0, blur_along(axis, limit), edged);
+    var total = pairs.centre_reach.x * own * textureSample(t_sprite, s_sprite, uv);
+    var kept = pairs.centre_reach.x * own;
+    let one = gaussian_split(pairs.first.xy, 1.0);
+    let two = gaussian_split(pairs.first.zw, 3.0);
+    let three = gaussian_split(pairs.second.xy, 5.0);
+    let four = gaussian_split(pairs.second.zw, 7.0);
+    let five = gaussian_split(pairs.third.xy, 9.0);
+    let six = gaussian_split(pairs.third.zw, 11.0);
+    if (reach >= 1.0) {
+        gaussian_tap(&total, &kept, uv, texel, 1.0, one.x, axis, limit, edged);
+    }
+    if (reach >= 2.0) {
+        gaussian_tap(&total, &kept, uv, texel, 2.0, one.y, axis, limit, edged);
+    }
+    if (reach >= 3.0) {
+        gaussian_tap(&total, &kept, uv, texel, 3.0, two.x, axis, limit, edged);
+    }
+    if (reach >= 4.0) {
+        gaussian_tap(&total, &kept, uv, texel, 4.0, two.y, axis, limit, edged);
+    }
+    if (reach >= 5.0) {
+        gaussian_tap(&total, &kept, uv, texel, 5.0, three.x, axis, limit, edged);
+    }
+    if (reach >= 6.0) {
+        gaussian_tap(&total, &kept, uv, texel, 6.0, three.y, axis, limit, edged);
+    }
+    if (reach >= 7.0) {
+        gaussian_tap(&total, &kept, uv, texel, 7.0, four.x, axis, limit, edged);
+    }
+    if (reach >= 8.0) {
+        gaussian_tap(&total, &kept, uv, texel, 8.0, four.y, axis, limit, edged);
+    }
+    if (reach >= 9.0) {
+        gaussian_tap(&total, &kept, uv, texel, 9.0, five.x, axis, limit, edged);
+    }
+    if (reach >= 10.0) {
+        gaussian_tap(&total, &kept, uv, texel, 10.0, five.y, axis, limit, edged);
+    }
+    if (reach >= 11.0) {
+        gaussian_tap(&total, &kept, uv, texel, 11.0, six.x, axis, limit, edged);
+    }
+    if (reach >= 12.0) {
+        gaussian_tap(&total, &kept, uv, texel, 12.0, six.y, axis, limit, edged);
+    }
+    return total / max(kept, 0.0001);
+}
+
+// A gaussian pass along `texel` over `uv`, which lies `axis` texels along the blur within the
+// `limit` texels of the frame. Every tap, the centre too, counts by how much of it lies within
+// the extent along the blur: a tap past it drops out, and the pass divides by what is left. A
+// pixel whose whole kernel lies inside the frame skips that accounting and, where each of its
+// source points is a texel centre, samples its taps in pairs. Along the edge each tap is
+// weighed on its own, since a pair with one tap past the frame has to lose only that one.
+fn gaussian_sum(
+    uv: vec2<f32>,
+    texel: vec2<f32>,
+    axis: f32,
+    limit: f32,
+    pairs: GaussPairs,
+    paired: bool,
+) -> vec4<f32> {
+    let reach = pairs.centre_reach.y;
+    if (paired && axis >= reach + 0.5 && axis <= limit - reach - 0.5) {
+        let first = pairs.first;
+        let second = pairs.second;
+        let third = pairs.third;
+        var total = pairs.centre_reach.x * textureSample(t_sprite, s_sprite, uv);
+        var kept = pairs.centre_reach.x;
+        if (reach >= 1.0) {
+            gaussian_pair(&total, &kept, uv, texel, first.x, first.y);
+        }
+        if (reach >= 3.0) {
+            gaussian_pair(&total, &kept, uv, texel, first.z, first.w);
+        }
+        if (reach >= 5.0) {
+            gaussian_pair(&total, &kept, uv, texel, second.x, second.y);
+        }
+        if (reach >= 7.0) {
+            gaussian_pair(&total, &kept, uv, texel, second.z, second.w);
+        }
+        if (reach >= 9.0) {
+            gaussian_pair(&total, &kept, uv, texel, third.x, third.y);
+        }
+        if (reach >= 11.0) {
+            gaussian_pair(&total, &kept, uv, texel, third.z, third.w);
+        }
+        return total / kept;
+    }
+    return gaussian_alone(uv, texel, axis, limit, pairs);
+}
+
+// What a pass over the whole target reads. The vertex shader loads the pass's `Blur` once and
+// works out from it what every pixel would otherwise repeat; see `vs_mask` for why.
 struct BlurVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
-    // The pass's `Blur`: its direction, radius and level, which the vertex shader read.
-    @location(1) @interpolate(flat) blur: vec4<f32>,
+    // Where the pixel lies along the blur, in texels of the texture it reads.
+    @location(1) axis: f32,
+    // The step from a texel to the next along the blur, in texture coordinates, and how many
+    // texels of the texture hold the frame along the blur.
+    @location(2) @interpolate(flat) texel_limit: vec3<f32>,
+    @location(3) @interpolate(flat) pairs_first: vec4<f32>,
+    @location(4) @interpolate(flat) pairs_second: vec4<f32>,
+    @location(5) @interpolate(flat) pairs_third: vec4<f32>,
+    @location(6) @interpolate(flat) pairs_centre: vec2<f32>,
+    // How many texels of the texture hold the frame on each axis.
+    @location(7) @interpolate(flat) extent: vec2<f32>,
 }
 
 @vertex
 fn vs_blur(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> BlurVarying {
     let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
-
     let blur = load_blur(instance_id);
+    let size = vec2<f32>(textureDimensions(t_sprite));
+    let extent = blur_extent(blur.level);
+    let sigma = max(blur.radius, 0.0001);
+    let pairs = gaussian_pairs(sigma);
 
     var out = BlurVarying();
     out.position = vec4<f32>(unit_vertex.x * 2.0 - 1.0, 1.0 - unit_vertex.y * 2.0, 0.0, 1.0);
     out.uv = unit_vertex;
-    out.blur = vec4<f32>(blur.direction, blur.radius, f32(blur.level));
+    out.axis = dot(unit_vertex * size, blur.direction);
+    out.texel_limit = vec3<f32>(blur.direction / size, dot(extent, blur.direction));
+    out.pairs_first = pairs.first;
+    out.pairs_second = pairs.second;
+    out.pairs_third = pairs.third;
+    out.pairs_centre = pairs.centre_reach;
+    out.extent = extent;
     return out;
 }
 
@@ -1746,46 +1963,19 @@ fn blur_along(at: f32, limit: f32) -> f32 {
     return saturate(min(at + 0.5, limit) - max(at - 0.5, 0.0));
 }
 
-// Pairs neighbouring taps into one bilinear fetch placed between them by their weights, which
-// halves the fetches of a plain gaussian. It relies on sampling a texture of the same size as the
-// target, so every pair lands between two texel centres along the axis.
+// A gaussian of the pass's standard deviation over the target, along the direction its `Blur`
+// names. The texture it reads is the size of the target, so every pair lands between two texel
+// centres along the blur.
 @fragment
 fn fs_gaussian(input: BlurVarying) -> @location(0) vec4<f32> {
-    return gaussian_pass(input.uv, input.blur.xy, input.blur.z, blur_extent(u32(input.blur.w)));
-}
-
-// One gaussian pass along `direction` at `uv`, with `radius` as its standard deviation. Every
-// tap, the centre too, counts by how much of it lies within `extent` along `direction`: a tap
-// past it drops out of the pair it belongs to, and the pass divides by what is left.
-fn gaussian_pass(uv: vec2<f32>, direction: vec2<f32>, radius: f32, extent: vec2<f32>) -> vec4<f32> {
-    let size = vec2<f32>(textureDimensions(t_sprite));
-    let texel = direction / size;
-    let axis = dot(uv * size, direction);
-    let limit = dot(extent, direction);
-    let sigma = max(radius, 0.0001);
-    let reach = min(ceil(sigma * 3.0), 24.0);
-    let spread = 2.0 * sigma * sigma;
-
-    let own = blur_along(axis, limit);
-    var total = own * textureSample(t_sprite, s_sprite, uv);
-    var weight = own;
-    var inner = 1.0;
-    while (inner <= reach) {
-        let outer = inner + 1.0;
-        let inner_weight = exp(-inner * inner / spread);
-        let outer_weight = select(0.0, exp(-outer * outer / spread), outer <= reach);
-        for (var side = -1.0; side <= 1.0; side += 2.0) {
-            let inner_tap = inner_weight * blur_along(axis + inner * side, limit);
-            let outer_tap = outer_weight * blur_along(axis + outer * side, limit);
-            let pair = inner_tap + outer_tap;
-            let at = texel * (side * (inner * inner_tap + outer * outer_tap) / max(pair, 0.0001));
-            total += pair * textureSample(t_sprite, s_sprite, uv + at);
-            weight += pair;
-        }
-        inner += 2.0;
-    }
-
-    return total / max(weight, 0.0001);
+    return gaussian_sum(
+        input.uv,
+        input.texel_limit.xy,
+        input.axis,
+        input.texel_limit.z,
+        GaussPairs(input.pairs_first, input.pairs_second, input.pairs_third, input.pairs_centre),
+        true,
+    );
 }
 
 // Four taps at `centre` plus each of `offsets` and their mirror images, in texels of the texture
@@ -1809,7 +1999,7 @@ fn pyramid_taps(centre: vec2<f32>, offset: vec2<f32>, extent: vec2<f32>) -> vec4
 // under it.
 @fragment
 fn fs_pyramid_down(input: BlurVarying) -> @location(0) vec4<f32> {
-    return pyramid_taps(input.position.xy * 2.0, vec2<f32>(1.0), blur_extent(u32(input.blur.w)));
+    return pyramid_taps(input.position.xy * 2.0, vec2<f32>(1.0), input.extent);
 }
 
 // Doubles the level it reads, back towards full size. Four bilinear taps half a texel out on
@@ -1817,7 +2007,7 @@ fn fs_pyramid_down(input: BlurVarying) -> @location(0) vec4<f32> {
 // tent alone leaves at every texel of the level below and keeps its grid from showing.
 @fragment
 fn fs_pyramid_up(input: BlurVarying) -> @location(0) vec4<f32> {
-    return pyramid_taps(input.position.xy * 0.5, vec2<f32>(0.5), blur_extent(u32(input.blur.w)));
+    return pyramid_taps(input.position.xy * 0.5, vec2<f32>(0.5), input.extent);
 }
 
 // Clears the damaged part of the kept frame, scissored to it, before the damage is drawn again.
@@ -1907,6 +2097,11 @@ struct MaskVarying {
     // How far the corners of the clip are smoothed towards a squircle, how much of the layer
     // shows, and the standard deviation of a blur the composite finishes, in source texels.
     @location(10) @interpolate(flat) tail: vec3<f32>,
+    // The pairs of that blur, which every composite carries whether or not it finishes one.
+    @location(11) @interpolate(flat) pairs_first: vec4<f32>,
+    @location(12) @interpolate(flat) pairs_second: vec4<f32>,
+    @location(13) @interpolate(flat) pairs_third: vec4<f32>,
+    @location(14) @interpolate(flat) pairs_centre: vec2<f32>,
 }
 
 @vertex
@@ -1932,6 +2127,11 @@ fn vs_mask(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
     out.transform = vec2<f32>(
         select(0.0, 1.0, mask.scale != 1.0 || any(mask.translation != vec2<f32>(0.0))), mask.scale);
     out.tail = vec3<f32>(mask.corner_smoothing, mask.opacity, mask.pad);
+    let pairs = gaussian_pairs(max(mask.pad, 0.0001));
+    out.pairs_first = pairs.first;
+    out.pairs_second = pairs.second;
+    out.pairs_third = pairs.third;
+    out.pairs_centre = pairs.centre_reach;
     return out;
 }
 
@@ -2039,10 +2239,13 @@ fn fs_mask(input: MaskVarying) -> @location(0) vec4<f32> {
     return composite_sample(texel, input.frame_inverse) * coverage * input.tail.y;
 }
 
-// `fs_mask` for a layer the gaussian has only blurred across, which runs the pass down on the
-// way into the frame with the mask's `pad` as its standard deviation. It takes one tap per
-// texel rather than pairing them, so a source point between texel centres, as a transformed
-// layer has, gets the bilinear sample of what the pass down would have stored.
+
+// `fs_mask` for a layer the gaussian has only blurred across, which finishes the pass down on
+// the way into the frame, down from the source point the pixel reads. A layer on the frame's
+// grid samples its taps in pairs, as `gaussian_sum` does away from the frame's edge. A scaled
+// or translated layer samples every tap on its own: its source points fall between texel
+// centres, where pairing two taps into one bilinear fetch would not give the sample the pass
+// down would have stored.
 @fragment
 fn fs_mask_gaussian(input: MaskVarying) -> @location(0) vec4<f32> {
     let source_point = composite_point(input);
@@ -2052,26 +2255,13 @@ fn fs_mask_gaussian(input: MaskVarying) -> @location(0) vec4<f32> {
     }
     let size = vec2<f32>(textureDimensions(t_sprite));
     let centre = clamp(source_point, input.texels.xy, input.texels.zw);
-    let uv = centre / globals.viewport_size;
-    let texel = vec2<f32>(0.0, 1.0) / size;
-    let sigma = max(input.tail.z, 0.0001);
-    let reach = min(ceil(sigma * 3.0), 24.0);
-    let spread = 2.0 * sigma * sigma;
-
-    // the taps past the frame's edge drop out, as in `gaussian_pass`
-    let limit = globals.viewport_size.y;
-    let own = blur_along(centre.y, limit);
-    var total = own * textureSample(t_sprite, s_sprite, uv);
-    var weight = own;
-    var tap = 1.0;
-    while (tap <= reach) {
-        let tap_weight = exp(-tap * tap / spread);
-        let below = tap_weight * blur_along(centre.y + tap, limit);
-        let above = tap_weight * blur_along(centre.y - tap, limit);
-        total += below * textureSample(t_sprite, s_sprite, uv + texel * tap);
-        total += above * textureSample(t_sprite, s_sprite, uv - texel * tap);
-        weight += below + above;
-        tap += 1.0;
-    }
-    return total / max(weight, 0.0001) * coverage * input.tail.y;
+    let blurred = gaussian_sum(
+        centre / globals.viewport_size,
+        vec2<f32>(0.0, 1.0) / size,
+        centre.y,
+        globals.viewport_size.y,
+        GaussPairs(input.pairs_first, input.pairs_second, input.pairs_third, input.pairs_centre),
+        input.transform.x < 0.5,
+    );
+    return blurred * coverage * input.tail.y;
 }
