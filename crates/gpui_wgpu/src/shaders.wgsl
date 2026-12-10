@@ -1609,9 +1609,25 @@ struct Backdrop {
     saturation: f32,
 }
 
+// The vertex shader reads the backdrop once per vertex and hands its numbers on as flat
+// varyings. A fragment shader that read them per pixel cost several times more on the tile
+// based GPUs of phones, where a load from the instance buffer is a memory access in every
+// fragment.
 struct BackdropVarying {
     @builtin(position) position: vec4<f32>,
-    @location(0) @interpolate(flat) backdrop_id: u32,
+    @location(0) @interpolate(flat) bounds: vec4<f32>,
+    @location(1) @interpolate(flat) corner_radii: vec4<f32>,
+    @location(2) @interpolate(flat) tint: vec4<f32>,
+    // The corner smoothing, the tint amount, the saturation and the opacity.
+    @location(3) @interpolate(flat) weights: vec4<f32>,
+}
+
+fn bounds_of(v: vec4<f32>) -> Bounds {
+    return Bounds(v.xy, v.zw);
+}
+
+fn corners_of(v: vec4<f32>) -> Corners {
+    return Corners(v.x, v.y, v.z, v.w);
 }
 
 @vertex
@@ -1622,8 +1638,20 @@ fn vs_backdrop(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) i
     var out = BackdropVarying();
     let clipped = clip_to_mask(unit_vertex, backdrop.bounds, backdrop.content_mask);
     out.position = to_device_position_impl(clipped.position);
-    out.backdrop_id = instance_id;
+    out.bounds = vec4<f32>(backdrop.bounds.origin, backdrop.bounds.size);
+    out.corner_radii = vec4<f32>(backdrop.corner_radii.top_left, backdrop.corner_radii.top_right,
+        backdrop.corner_radii.bottom_right, backdrop.corner_radii.bottom_left);
+    out.tint = vec4<f32>(backdrop.tint.h, backdrop.tint.s, backdrop.tint.l, backdrop.tint.a);
+    out.weights = vec4<f32>(backdrop.corner_smoothing, backdrop.tint_amount, backdrop.saturation,
+        backdrop.opacity);
     return out;
+}
+
+// How much of a destination pixel the backdrop covers.
+fn backdrop_coverage(input: BackdropVarying) -> f32 {
+    let distance = quad_sdf(input.position.xy, bounds_of(input.bounds), corners_of(input.corner_radii),
+        input.weights.x);
+    return saturate(0.5 - distance);
 }
 
 // A backdrop replaces what it covers with the blurred copy of it rather than laying that copy
@@ -1643,29 +1671,22 @@ fn vs_backdrop(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) i
 // so it applies to premultiplied colour as it stands, clamped to what the alpha can hold.
 @fragment
 fn fs_backdrop(input: BackdropVarying) -> @location(0) vec4<f32> {
-    let backdrop = load_backdrop(input.backdrop_id);
-    let position = input.position.xy;
-    let sampled = textureSample(t_sprite, s_sprite, position / globals.viewport_size);
-    let distance = quad_sdf(position, backdrop.bounds, backdrop.corner_radii, backdrop.corner_smoothing);
-    let coverage = saturate(0.5 - distance);
-    let luma = dot(sampled.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-    let vivid = clamp(mix(vec3<f32>(luma), sampled.rgb, backdrop.saturation), vec3<f32>(0.0), vec3<f32>(sampled.a));
-    let tint = hsla_to_rgba(backdrop.tint);
-    let tinted = mix(vec4<f32>(vivid, sampled.a), vec4<f32>(tint.rgb * tint.a, tint.a), backdrop.tint_amount);
+    let sampled = textureSample(t_sprite, s_sprite, input.position.xy / globals.viewport_size);
+    let coverage = backdrop_coverage(input);
+    let tint_input = input.tint;
+    let tint = hsla_to_rgba(Hsla(tint_input.x, tint_input.y, tint_input.z, tint_input.w));
+    let vivid = clamp(mix(vec3<f32>(dot(sampled.rgb, vec3<f32>(0.2126, 0.7152, 0.0722))), sampled.rgb,
+        input.weights.z), vec3<f32>(0.0), vec3<f32>(sampled.a));
+    let tinted = mix(vec4<f32>(vivid, sampled.a), vec4<f32>(tint.rgb * tint.a, tint.a), input.weights.y);
 
-    return tinted * coverage * backdrop.opacity;
+    return tinted * coverage * input.weights.w;
 }
 
 /// The hole the blurred copy lands in: alpha alone, blended so the destination keeps `1 - k`
 /// of itself, colour and alpha together.
 @fragment
 fn fs_backdrop_punch(input: BackdropVarying) -> @location(0) vec4<f32> {
-    let backdrop = load_backdrop(input.backdrop_id);
-    let position = input.position.xy;
-    let distance = quad_sdf(position, backdrop.bounds, backdrop.corner_radii, backdrop.corner_smoothing);
-    let coverage = saturate(0.5 - distance);
-
-    return vec4<f32>(0.0, 0.0, 0.0, coverage * backdrop.opacity);
+    return vec4<f32>(0.0, 0.0, 0.0, backdrop_coverage(input) * input.weights.w);
 }
 
 // --- blur --- //
@@ -1688,18 +1709,20 @@ struct Blur {
 struct BlurVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
-    // Where the pass's `Blur` or `Mask` sits in the instance data.
-    @location(1) @interpolate(flat) instance_id: u32,
+    // The pass's `Blur`: its direction, radius and level, which the vertex shader read.
+    @location(1) @interpolate(flat) blur: vec4<f32>,
 }
 
 @vertex
 fn vs_blur(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> BlurVarying {
     let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
 
+    let blur = load_blur(instance_id);
+
     var out = BlurVarying();
     out.position = vec4<f32>(unit_vertex.x * 2.0 - 1.0, 1.0 - unit_vertex.y * 2.0, 0.0, 1.0);
     out.uv = unit_vertex;
-    out.instance_id = instance_id;
+    out.blur = vec4<f32>(blur.direction, blur.radius, f32(blur.level));
     return out;
 }
 
@@ -1728,8 +1751,7 @@ fn blur_along(at: f32, limit: f32) -> f32 {
 // target, so every pair lands between two texel centres along the axis.
 @fragment
 fn fs_gaussian(input: BlurVarying) -> @location(0) vec4<f32> {
-    let blur = load_blur(input.instance_id);
-    return gaussian_pass(input.uv, blur.direction, blur.radius, blur_extent(blur.level));
+    return gaussian_pass(input.uv, input.blur.xy, input.blur.z, blur_extent(u32(input.blur.w)));
 }
 
 // One gaussian pass along `direction` at `uv`, with `radius` as its standard deviation. Every
@@ -1787,8 +1809,7 @@ fn pyramid_taps(centre: vec2<f32>, offset: vec2<f32>, extent: vec2<f32>) -> vec4
 // under it.
 @fragment
 fn fs_pyramid_down(input: BlurVarying) -> @location(0) vec4<f32> {
-    let blur = load_blur(input.instance_id);
-    return pyramid_taps(input.position.xy * 2.0, vec2<f32>(1.0), blur_extent(blur.level));
+    return pyramid_taps(input.position.xy * 2.0, vec2<f32>(1.0), blur_extent(u32(input.blur.w)));
 }
 
 // Doubles the level it reads, back towards full size. Four bilinear taps half a texel out on
@@ -1796,8 +1817,7 @@ fn fs_pyramid_down(input: BlurVarying) -> @location(0) vec4<f32> {
 // tent alone leaves at every texel of the level below and keeps its grid from showing.
 @fragment
 fn fs_pyramid_up(input: BlurVarying) -> @location(0) vec4<f32> {
-    let blur = load_blur(input.instance_id);
-    return pyramid_taps(input.position.xy * 0.5, vec2<f32>(0.5), blur_extent(blur.level));
+    return pyramid_taps(input.position.xy * 0.5, vec2<f32>(0.5), blur_extent(u32(input.blur.w)));
 }
 
 // Clears the damaged part of the kept frame, scissored to it, before the damage is drawn again.
@@ -1835,9 +1855,53 @@ struct Mask {
     opacity: f32,
 }
 
+// The vertex shader reads the mask once per vertex and hands it on as flat varyings, as
+// `vs_backdrop` does.
+struct MaskVarying {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) source_bounds: vec4<f32>,
+    @location(1) @interpolate(flat) fade_bounds: vec4<f32>,
+    @location(2) @interpolate(flat) transform_origin: vec2<f32>,
+    @location(3) @interpolate(flat) translation: vec2<f32>,
+    @location(4) @interpolate(flat) scale: f32,
+    @location(5) @interpolate(flat) fades: vec4<f32>,
+    @location(6) @interpolate(flat) clip: vec4<f32>,
+    @location(7) @interpolate(flat) corners: vec4<f32>,
+    // The corner smoothing, the opacity and the blur's standard deviation.
+    @location(8) @interpolate(flat) tail: vec3<f32>,
+}
+
+@vertex
+fn vs_mask(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> MaskVarying {
+    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+    let mask = load_mask(instance_id);
+
+    var out = MaskVarying();
+    out.position = vec4<f32>(unit_vertex.x * 2.0 - 1.0, 1.0 - unit_vertex.y * 2.0, 0.0, 1.0);
+    out.source_bounds = vec4<f32>(mask.source_bounds.origin, mask.source_bounds.size);
+    out.fade_bounds = vec4<f32>(mask.fade_bounds.origin, mask.fade_bounds.size);
+    out.transform_origin = mask.transform_origin;
+    out.translation = mask.translation;
+    out.scale = mask.scale;
+    out.fades = vec4<f32>(mask.fade_top, mask.fade_bottom, mask.fade_left, mask.fade_right);
+    out.clip = vec4<f32>(mask.clip.origin, mask.clip.size);
+    out.corners = vec4<f32>(mask.corners.top_left, mask.corners.top_right, mask.corners.bottom_right,
+        mask.corners.bottom_left);
+    out.tail = vec3<f32>(mask.corner_smoothing, mask.opacity, mask.pad);
+    return out;
+}
+
+fn mask_of(input: MaskVarying) -> Mask {
+    let fades = input.fades;
+    let tail = input.tail;
+    return Mask(bounds_of(input.source_bounds), bounds_of(input.fade_bounds), input.transform_origin,
+        input.translation, input.scale, fades.x, fades.y, fades.z, fades.w, tail.z, bounds_of(input.clip),
+        corners_of(input.corners), tail.x, tail.y);
+}
+
 @fragment
-fn fs_mask(input: BlurVarying) -> @location(0) vec4<f32> {
-    let mask = load_mask(input.instance_id);
+fn fs_mask(input: MaskVarying) -> @location(0) vec4<f32> {
+    let mask = mask_of(input);
     let source_point = mask_source(mask, input.position.xy);
     let coverage = mask_coverage(mask, input.position.xy, source_point);
     if (coverage <= 0.0) {
@@ -1852,8 +1916,8 @@ fn fs_mask(input: BlurVarying) -> @location(0) vec4<f32> {
 // than pairing them, so a source point between texel centres, as a transformed layer has, gets
 // the bilinear sample of what the pass down would have stored.
 @fragment
-fn fs_mask_gaussian(input: BlurVarying) -> @location(0) vec4<f32> {
-    let mask = load_mask(input.instance_id);
+fn fs_mask_gaussian(input: MaskVarying) -> @location(0) vec4<f32> {
+    let mask = mask_of(input);
     let source_point = mask_source(mask, input.position.xy);
     let coverage = mask_coverage(mask, input.position.xy, source_point);
     if (coverage <= 0.0) {
