@@ -107,9 +107,11 @@ const SQUIRCLE_REACH: f32 = 0.528665;
 const GRAYSCALE_FACTORS: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
 
 const SIMPLE_PRIMITIVE_FLAG: u32 = 0x80000000u;
-/// Marks a quad with rounded corners, a solid fill and no border, which its fragment shader
-/// draws from its varyings alone.
+/// Marks a quad with rounded corners, a solid or linear gradient fill and no border, which its
+/// fragment shader draws from its varyings alone.
 const ROUNDED_PRIMITIVE_FLAG: u32 = 0x40000000u;
+/// The same for a quad with no rounded corners and a linear gradient fill.
+const PLAIN_PRIMITIVE_FLAG: u32 = 0x20000000u;
 
 struct Bounds {
     origin: vec2<f32>,
@@ -484,6 +486,41 @@ fn dither_offset(position: vec2<f32>) -> f32 {
     return (f32(threshold) + 0.5) * (1.0 / 8.0) - 1.0;
 }
 
+// A linear background's gradient along the frame's axes, and its offset: a point's projection
+// on the first two components plus the third is how far it lies along the gradient, 0 to 1. The
+// vertex shader works it out for a quad it can draw from its varyings alone.
+fn linear_gradient(background: Background, bounds: Bounds) -> vec3<f32> {
+    // -90 degrees to match the CSS gradient angle.
+    let radians = (background.gradient_angle_or_pattern_height % 360.0 - 90.0) * M_PI_F / 180.0;
+    var direction = vec2<f32>(cos(radians), sin(radians));
+
+    // Expand the short side to be the same as the long side
+    if (bounds.size.x > bounds.size.y) {
+        direction.y *= bounds.size.y / bounds.size.x;
+    } else {
+        direction.x *= bounds.size.x / bounds.size.y;
+    }
+
+    let extent = select(bounds.size.y, bounds.size.x, abs(direction.x) > abs(direction.y));
+    let direction_length = length(direction);
+    let span = background.colors[1].percentage - background.colors[0].percentage;
+    // The half-extent term is exactly half of `extent`, so the
+    // position-independent part reduces to this.
+    let offset = 0.5 - background.colors[0].percentage;
+
+    // t = dot(position - center, gradient.xy) + gradient.z
+    var gradient = vec3<f32>(0.0);
+    if (direction_length != 0.0 && extent != 0.0) {
+        if (span == 0.0) {
+            const STEP: f32 = 1e30;
+            gradient = vec3<f32>(direction / (direction_length * extent) * STEP, offset * STEP);
+        } else {
+            gradient = vec3<f32>(direction / (direction_length * extent * span), offset / span);
+        }
+    }
+    return gradient;
+}
+
 fn background_color(prepared: PreparedBackground, background: Background, bounds: Bounds,
     position: vec2<f32>) -> vec4<f32> {
     var color = prepared.color0;
@@ -493,35 +530,7 @@ fn background_color(prepared: PreparedBackground, background: Background, bounds
 
     switch (prepared.tag) {
         case 1u: {
-            // -90 degrees to match the CSS gradient angle.
-            let radians = (background.gradient_angle_or_pattern_height % 360.0 - 90.0)
-                * M_PI_F / 180.0;
-            var direction = vec2<f32>(cos(radians), sin(radians));
-
-            // Expand the short side to be the same as the long side
-            if (bounds.size.x > bounds.size.y) {
-                direction.y *= bounds.size.y / bounds.size.x;
-            } else {
-                direction.x *= bounds.size.x / bounds.size.y;
-            }
-
-            let extent = select(bounds.size.y, bounds.size.x, abs(direction.x) > abs(direction.y));
-            let direction_length = length(direction);
-            let span = background.colors[1].percentage - background.colors[0].percentage;
-            // The half-extent term is exactly half of `extent`, so the
-            // position-independent part reduces to this.
-            let offset = 0.5 - background.colors[0].percentage;
-
-            // t = dot(position - center, gradient.xy) + gradient.z
-            var gradient = vec3<f32>(0.0);
-            if (direction_length != 0.0 && extent != 0.0) {
-                if (span == 0.0) {
-                    const STEP: f32 = 1e30;
-                    gradient = vec3<f32>(direction / (direction_length * extent) * STEP, offset * STEP);
-                } else {
-                    gradient = vec3<f32>(direction / (direction_length * extent * span), offset / span);
-                }
-            }
+            let gradient = linear_gradient(background, bounds);
             let center = bounds.origin + bounds.size * 0.5;
             let t = saturate(dot(position - center, gradient.xy) + gradient.z);
             color = mix(prepared.color0, prepared.color1, t);
@@ -619,10 +628,14 @@ struct QuadVarying {
     @location(2) @interpolate(flat) background_color0: vec4<f32>,
     @location(3) @interpolate(flat) background_color1: vec4<f32>,
     @location(4) @interpolate(flat) background_tag: u32,
-    // The quad's bounds, corner radii and corner smoothing, for a rounded solid one.
+    // The quad's bounds, corner radii and corner smoothing, for a rounded one drawn from them.
     @location(5) @interpolate(flat) bounds: vec4<f32>,
     @location(6) @interpolate(flat) corner_radii: vec4<f32>,
     @location(7) @interpolate(flat) corner_smoothing: f32,
+    // A linear background's gradient, and the centre of the bounds it is measured from.
+    @location(8) @interpolate(flat) gradient_center: vec4<f32>,
+    // That gradient's offset, and the background's colour space.
+    @location(9) @interpolate(flat) offset_space: vec2<f32>,
 }
 
 @vertex
@@ -646,13 +659,16 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
     // the grid fills every pixel it draws.
     let on_grid = all(cover.origin == quad.bounds.origin) && all(cover.size == quad.bounds.size);
     let simple = !is_shaped(quad) && quad.background.tag == 0u && on_grid;
-    // A rounded quad with a solid fill and no border needs its shape and nothing else a pixel
-    // could not be handed up front, which on the tile based GPUs of phones is several times
-    // cheaper than reading the quad back in every fragment.
-    let rounded = has_rounded_corners(quad.corner_radii) && !has_border(quad.border_widths)
-        && quad.background.tag == 0u;
+    // A quad with no border and a solid or linear gradient fill needs its shape, its fill and
+    // nothing a pixel could not be handed up front, which on the tile based GPUs of phones is
+    // several times cheaper than reading the quad back in every fragment.
+    let fillable = !has_border(quad.border_widths)
+        && (quad.background.tag == 0u || quad.background.tag == 1u);
+    let rounded = fillable && has_rounded_corners(quad.corner_radii);
+    let plain = fillable && !has_rounded_corners(quad.corner_radii);
     out.quad_id = instance_id | select(0u, SIMPLE_PRIMITIVE_FLAG, simple)
-        | select(0u, ROUNDED_PRIMITIVE_FLAG, rounded);
+        | select(0u, ROUNDED_PRIMITIVE_FLAG, rounded)
+        | select(0u, PLAIN_PRIMITIVE_FLAG, plain);
     out.bounds = vec4<f32>(quad.bounds.origin, quad.bounds.size);
     out.corner_radii = vec4<f32>(quad.corner_radii.top_left, quad.corner_radii.top_right,
         quad.corner_radii.bottom_right, quad.corner_radii.bottom_left);
@@ -661,7 +677,32 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
     out.background_color0 = background.color0;
     out.background_color1 = background.color1;
     out.background_tag = background.tag;
+    let gradient = linear_gradient(quad.background, quad.bounds);
+    out.gradient_center = vec4<f32>(gradient.xy, quad.bounds.origin + quad.bounds.size * 0.5);
+    out.offset_space = vec2<f32>(gradient.z, f32(quad.background.color_space));
     return out;
+}
+
+// What a quad without a border is filled with at the pixel, as `background_color` works it out
+// for a solid or a linear gradient, read from the varyings rather than the quad.
+fn lean_background(input: QuadVarying) -> vec4<f32> {
+    if (input.background_tag == 0u) {
+        return input.background_color0;
+    }
+
+    // t = dot(position - center, gradient.xy) + gradient.z
+    let t = saturate(dot(input.position.xy - input.gradient_center.zw, input.gradient_center.xy)
+        + input.offset_space.x);
+    var color = mix(input.background_color0, input.background_color1, t);
+    if (input.offset_space.y == 1.0) {
+        color = oklab_to_linear_srgb(color);
+    } else {
+        color = srgba_to_linear(color);
+    }
+
+    // Dither to reduce banding in gradients (especially dark/alpha).
+    let dither = dither_offset(input.position.xy);
+    return vec4<f32>(color.rgb + dither * 1.0 / 255.0, color.a + dither * 1.5 / 255.0);
 }
 
 @fragment
@@ -669,14 +710,15 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
     if ((input.quad_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
         return blend_color(input.background_color0, 1.0);
     }
-    if ((input.quad_id & ROUNDED_PRIMITIVE_FLAG) != 0u) {
+    if ((input.quad_id & (ROUNDED_PRIMITIVE_FLAG | PLAIN_PRIMITIVE_FLAG)) != 0u) {
         // What the general path below comes to for a quad without a border: its fill, by how
         // much of the pixel the shape leaves uncovered.
         let bounds = bounds_of(input.bounds);
         let coverage = pixel_coverage(input.position.xy, bounds);
-        let distance = quad_sdf(input.position.xy, bounds, corners_of(input.corner_radii),
-            input.corner_smoothing);
-        return blend_color(input.background_color0, min(coverage, saturate(0.5 - distance)));
+        let kept = select(1.0, saturate(0.5 - quad_sdf(input.position.xy, bounds,
+            corners_of(input.corner_radii), input.corner_smoothing)),
+            (input.quad_id & ROUNDED_PRIMITIVE_FLAG) != 0u);
+        return blend_color(lean_background(input), min(coverage, kept));
     }
 
     let quad = load_quad(input.quad_id);
