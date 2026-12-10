@@ -1555,11 +1555,15 @@ struct PolychromeSprite {
 }
 
 
+// What a rounded sprite's pixels need of it, read once per vertex; see `vs_mask` for why.
 struct PolySpriteVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) tile_position: vec2<f32>,
     @location(1) @interpolate(flat) sprite_id: u32,
     @location(2) @interpolate(flat) opacity: f32,
+    @location(3) @interpolate(flat) bounds: vec4<f32>,
+    @location(4) @interpolate(flat) corner_radii: vec4<f32>,
+    @location(5) @interpolate(flat) grayscale: f32,
 }
 
 @vertex
@@ -1574,6 +1578,10 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     let simple = !has_rounded_corners(sprite.corner_radii) && sprite.grayscale == 0u;
     out.sprite_id = instance_id | select(0u, SIMPLE_PRIMITIVE_FLAG, simple);
     out.opacity = sprite.opacity;
+    out.bounds = vec4<f32>(sprite.bounds.origin, sprite.bounds.size);
+    out.corner_radii = vec4<f32>(sprite.corner_radii.top_left, sprite.corner_radii.top_right,
+        sprite.corner_radii.bottom_right, sprite.corner_radii.bottom_left);
+    out.grayscale = f32(sprite.grayscale);
     return out;
 }
 
@@ -1584,11 +1592,11 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
         return blend_color(color, input.opacity);
     }
 
-    let sprite = load_poly_sprite(input.sprite_id);
-    if (sprite.grayscale != 0u) {
+    if (input.grayscale > 0.5) {
         color = vec4<f32>(vec3<f32>(dot(color.rgb, GRAYSCALE_FACTORS)), color.a);
     }
-    let distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii, 0.0);
+    let distance = quad_sdf(input.position.xy, bounds_of(input.bounds),
+        corners_of(input.corner_radii), 0.0);
     return blend_color(color, input.opacity * saturate(0.5 - distance));
 }
 
