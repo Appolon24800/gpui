@@ -5755,7 +5755,7 @@ impl Window {
             ),
             false => (Bounds::default(), Corners::default(), 0.),
         };
-        let filter = Filter {
+        let mut filter = Filter {
             clip,
             corners,
             corner_smoothing,
@@ -5773,6 +5773,15 @@ impl Window {
         if filter.is_noop() {
             return f(self);
         }
+        // An opacity the elements around the layer carry multiplies the layer's own on its way
+        // back, and what the layer holds paints without it. Faded one primitive at a time, every
+        // primitive of the layer changes on every frame of a fade, so the renderer can keep none
+        // of it: a line of lyrics that is blurred is blurred again on every frame of the player
+        // opening or closing. Compositing is linear in its source, so where the primitives do not
+        // overlap the layer faded as one is the same picture. Where they do, it differs by what an
+        // upper one would have let through to a lower one, at most a quarter of it midway.
+        let inherited = self.element_opacity;
+        filter.opacity *= inherited;
 
         let transform_origin = match grows_from {
             Some(origin) => {
@@ -5823,7 +5832,10 @@ impl Window {
         self.next_frame
             .scene
             .push_filter(source_bounds, transform_origin, content_mask, filter);
+        let outer_opacity = self.element_opacity;
+        self.element_opacity = 1.;
         let result = f(self);
+        self.element_opacity = outer_opacity;
         self.next_frame.scene.pop_filter();
         if scaled {
             self.overscan_suppressed -= 1;
