@@ -1855,79 +1855,206 @@ struct Mask {
     opacity: f32,
 }
 
-// The vertex shader reads the mask once per vertex and hands it on as flat varyings, as
-// `vs_backdrop` does.
+// Where a destination pixel of a layer reads its source, undoing the layer's transform.
+fn mask_source(mask: Mask, destination_point: vec2<f32>) -> vec2<f32> {
+    return mask.transform_origin
+        + (destination_point - mask.translation - mask.transform_origin) / mask.scale;
+}
+
+// Where a point of a layer's source lands in the frame, applying the layer's transform.
+fn mask_destination(mask: Mask, source_point: vec2<f32>) -> vec2<f32> {
+    return mask.transform_origin + (source_point - mask.transform_origin) * mask.scale
+        + mask.translation;
+}
+
+// The first and last texel centre of a layer's source, each held half a texel inside the texels
+// the layer covers and inside the frame, so a stretched edge repeats the layer's last texels
+// rather than blending them with whatever lies past it. A pixel centre of an untransformed
+// layer is already between them, so its sample does not move.
+fn mask_texels(mask: Mask) -> vec4<f32> {
+    let low = max(floor(mask.source_bounds.origin), vec2<f32>(0.0)) + 0.5;
+    let high = min(
+        ceil(mask.source_bounds.origin + mask.source_bounds.size),
+        globals.viewport_size,
+    ) - 0.5;
+    return vec4<f32>(low, max(low, high));
+}
+
+// The vertex shader reads the mask once per vertex, works out from it what every pixel of
+// the composite would otherwise repeat, and hands that on as flat varyings, along with the
+// pixel's place in the layer's source: the pixel itself for a layer on the frame's grid, and
+// an affine function of the pixel for a scaled or translated one, which interpolation carries
+// across the quad exactly. A fragment shader that read the mask per pixel cost several times
+// more on the tile based GPUs of phones, where a load from the instance buffer is a memory
+// access in every fragment.
 struct MaskVarying {
     @builtin(position) position: vec4<f32>,
-    @location(0) @interpolate(flat) source_bounds: vec4<f32>,
-    @location(1) @interpolate(flat) fade_bounds: vec4<f32>,
-    @location(2) @interpolate(flat) transform_origin: vec2<f32>,
-    @location(3) @interpolate(flat) translation: vec2<f32>,
-    @location(4) @interpolate(flat) scale: f32,
-    @location(5) @interpolate(flat) fades: vec4<f32>,
-    @location(6) @interpolate(flat) clip: vec4<f32>,
-    @location(7) @interpolate(flat) corners: vec4<f32>,
-    // The corner smoothing, the opacity and the blur's standard deviation.
-    @location(8) @interpolate(flat) tail: vec3<f32>,
+    @location(0) source_point: vec2<f32>,
+    // The source bounds clamped to the frame: where they start, then where they end.
+    @location(1) @interpolate(flat) source: vec4<f32>,
+    // Where those bounds land in the frame once the layer's transform is applied.
+    @location(2) @interpolate(flat) destination: vec4<f32>,
+    @location(3) @interpolate(flat) fade_bounds: vec4<f32>,
+    @location(4) @interpolate(flat) fades: vec4<f32>,
+    @location(5) @interpolate(flat) clip: vec4<f32>,
+    @location(6) @interpolate(flat) corners: vec4<f32>,
+    // The first and last texel centre of the source.
+    @location(7) @interpolate(flat) texels: vec4<f32>,
+    @location(8) @interpolate(flat) frame_inverse: vec2<f32>,
+    // 1 when the layer is scaled or translated on its way back and 0 when it is not, and its
+    // scale either way.
+    @location(9) @interpolate(flat) transform: vec2<f32>,
+    // How far the corners of the clip are smoothed towards a squircle, how much of the layer
+    // shows, and the standard deviation of a blur the composite finishes, in source texels.
+    @location(10) @interpolate(flat) tail: vec3<f32>,
 }
 
 @vertex
 fn vs_mask(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> MaskVarying {
     let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
     let mask = load_mask(instance_id);
+    let frame = globals.viewport_size;
+    let source_start = max(mask.source_bounds.origin, vec2<f32>(0.0));
+    let source_end = min(mask.source_bounds.origin + mask.source_bounds.size, frame);
 
     var out = MaskVarying();
     out.position = vec4<f32>(unit_vertex.x * 2.0 - 1.0, 1.0 - unit_vertex.y * 2.0, 0.0, 1.0);
-    out.source_bounds = vec4<f32>(mask.source_bounds.origin, mask.source_bounds.size);
+    out.source_point = mask_source(mask, unit_vertex * frame);
+    out.source = vec4<f32>(source_start, source_end);
+    out.destination = vec4<f32>(mask_destination(mask, source_start), mask_destination(mask, source_end));
     out.fade_bounds = vec4<f32>(mask.fade_bounds.origin, mask.fade_bounds.size);
-    out.transform_origin = mask.transform_origin;
-    out.translation = mask.translation;
-    out.scale = mask.scale;
     out.fades = vec4<f32>(mask.fade_top, mask.fade_bottom, mask.fade_left, mask.fade_right);
     out.clip = vec4<f32>(mask.clip.origin, mask.clip.size);
     out.corners = vec4<f32>(mask.corners.top_left, mask.corners.top_right, mask.corners.bottom_right,
         mask.corners.bottom_left);
+    out.texels = mask_texels(mask);
+    out.frame_inverse = 1.0 / frame;
+    out.transform = vec2<f32>(
+        select(0.0, 1.0, mask.scale != 1.0 || any(mask.translation != vec2<f32>(0.0))), mask.scale);
     out.tail = vec3<f32>(mask.corner_smoothing, mask.opacity, mask.pad);
     return out;
 }
 
-fn mask_of(input: MaskVarying) -> Mask {
+// Where a pixel of the frame reads the layer's source.
+fn composite_point(input: MaskVarying) -> vec2<f32> {
+    return select(input.position.xy, input.source_point, input.transform.x > 0.5);
+}
+
+// How much of a destination pixel the layer covers, counting only the part of its source inside
+// the frame. An untransformed layer keeps the frame's pixel grid, so a pixel is in or out. A
+// transformed one covers each pixel as far as its transformed bounds overlap it, which smooths
+// the edge the texel clamp below leaves hard.
+fn composite_coverage(input: MaskVarying, source_point: vec2<f32>) -> f32 {
+    if (input.transform.x < 0.5) {
+        if (any(source_point < input.source.xy) || any(source_point >= input.source.zw)) {
+            return 0.0;
+        }
+        return 1.0;
+    }
+    let destination_point = input.position.xy;
+    let overlap = clamp(
+        min(destination_point + 0.5, input.destination.zw) - max(destination_point - 0.5, input.destination.xy),
+        vec2<f32>(0.0),
+        vec2<f32>(1.0),
+    );
+    return overlap.x * overlap.y;
+}
+
+// How much of the layer reaches a destination pixel: nothing outside the source or the frame, a
+// share of the pixel for a transformed one, and from there what its fades leave towards its
+// edges and its rounded clip. Nothing runs for a fade or a corner the layer lacks.
+fn composite_reach(input: MaskVarying, source_point: vec2<f32>) -> f32 {
+    let coverage = composite_coverage(input, source_point);
+    if (coverage <= 0.0) {
+        return 0.0;
+    }
+
+    let fade_bounds = input.fade_bounds;
     let fades = input.fades;
-    let tail = input.tail;
-    return Mask(bounds_of(input.source_bounds), bounds_of(input.fade_bounds), input.transform_origin,
-        input.translation, input.scale, fades.x, fades.y, fades.z, fades.w, tail.z, bounds_of(input.clip),
-        corners_of(input.corners), tail.x, tail.y);
+    var fade = 1.0;
+    if (fades.x > 0.0) {
+        fade = min(fade, smoothstep(0.0, fades.x, source_point.y - fade_bounds.y));
+    }
+    if (fades.y > 0.0) {
+        fade = min(fade, smoothstep(0.0, fades.y, fade_bounds.y + fade_bounds.w - source_point.y));
+    }
+    if (fades.z > 0.0) {
+        fade = min(fade, smoothstep(0.0, fades.z, source_point.x - fade_bounds.x));
+    }
+    if (fades.w > 0.0) {
+        fade = min(fade, smoothstep(0.0, fades.w, fade_bounds.x + fade_bounds.z - source_point.x));
+    }
+    // A layer clipped to rounded corners covers each source point as far as it lies inside
+    // them, measured in frame pixels so the curve antialiases over one pixel at any scale.
+    // Each corner lies within a square of its own radius, so a source point inside the
+    // rectangle those radii leave is inside the clip outright and is not measured.
+    let corners = input.corners;
+    let widest = max(max(corners.x, corners.y), max(corners.z, corners.w));
+    if (widest > 0.0) {
+        let inner_low = input.clip.xy + vec2<f32>(widest);
+        let inner_high = input.clip.xy + input.clip.zw - vec2<f32>(widest);
+        if (any(source_point < inner_low) || any(source_point > inner_high)) {
+            let outside = quad_sdf(source_point, bounds_of(input.clip), corners_of(corners), input.tail.x);
+            fade *= saturate(0.5 - outside * input.transform.y);
+        }
+    }
+
+    return coverage * fade;
+}
+
+fn composite_sample(texel: vec2<f32>, frame_inverse: vec2<f32>) -> vec4<f32> {
+    return textureSampleLevel(t_sprite, s_sprite, texel * frame_inverse, 0.0);
+}
+
+// A layer on the frame's pixel grid that neither fades nor rounds: each pixel copies its texel.
+@fragment
+fn fs_mask_copy(input: MaskVarying) -> @location(0) vec4<f32> {
+    let source_point = input.position.xy;
+    if (any(source_point < input.source.xy) || any(source_point >= input.source.zw)) {
+        return vec4<f32>(0.0);
+    }
+    return composite_sample(source_point, input.frame_inverse) * input.tail.y;
+}
+
+// A layer that neither fades nor rounds, composited through its scale or its translation.
+@fragment
+fn fs_mask_moved(input: MaskVarying) -> @location(0) vec4<f32> {
+    let source_point = input.source_point;
+    let coverage = composite_coverage(input, source_point);
+    if (coverage <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+    let texel = clamp(source_point, input.texels.xy, input.texels.zw);
+    return composite_sample(texel, input.frame_inverse) * coverage * input.tail.y;
 }
 
 @fragment
 fn fs_mask(input: MaskVarying) -> @location(0) vec4<f32> {
-    let mask = mask_of(input);
-    let source_point = mask_source(mask, input.position.xy);
-    let coverage = mask_coverage(mask, input.position.xy, source_point);
+    let source_point = composite_point(input);
+    let coverage = composite_reach(input, source_point);
     if (coverage <= 0.0) {
         return vec4<f32>(0.0);
     }
-    let uv = mask_texel(mask, source_point) / globals.viewport_size;
-    return textureSample(t_sprite, s_sprite, uv) * coverage * mask.opacity;
+    let texel = clamp(source_point, input.texels.xy, input.texels.zw);
+    return composite_sample(texel, input.frame_inverse) * coverage * input.tail.y;
 }
 
 // `fs_mask` for a layer the gaussian has only blurred across, which runs the pass down on the
-// way into the frame with `pad` as its standard deviation. It takes one tap per texel rather
-// than pairing them, so a source point between texel centres, as a transformed layer has, gets
-// the bilinear sample of what the pass down would have stored.
+// way into the frame with the mask's `pad` as its standard deviation. It takes one tap per
+// texel rather than pairing them, so a source point between texel centres, as a transformed
+// layer has, gets the bilinear sample of what the pass down would have stored.
 @fragment
 fn fs_mask_gaussian(input: MaskVarying) -> @location(0) vec4<f32> {
-    let mask = mask_of(input);
-    let source_point = mask_source(mask, input.position.xy);
-    let coverage = mask_coverage(mask, input.position.xy, source_point);
+    let source_point = composite_point(input);
+    let coverage = composite_reach(input, source_point);
     if (coverage <= 0.0) {
         return vec4<f32>(0.0);
     }
     let size = vec2<f32>(textureDimensions(t_sprite));
-    let centre = mask_texel(mask, source_point);
+    let centre = clamp(source_point, input.texels.xy, input.texels.zw);
     let uv = centre / globals.viewport_size;
     let texel = vec2<f32>(0.0, 1.0) / size;
-    let sigma = max(mask.pad, 0.0001);
+    let sigma = max(input.tail.z, 0.0001);
     let reach = min(ceil(sigma * 3.0), 24.0);
     let spread = 2.0 * sigma * sigma;
 
@@ -1946,94 +2073,5 @@ fn fs_mask_gaussian(input: MaskVarying) -> @location(0) vec4<f32> {
         weight += below + above;
         tap += 1.0;
     }
-    return total / max(weight, 0.0001) * coverage * mask.opacity;
-}
-
-// Where a destination pixel of a layer reads its source, undoing the layer's transform.
-fn mask_source(mask: Mask, destination_point: vec2<f32>) -> vec2<f32> {
-    return mask.transform_origin
-        + (destination_point - mask.translation - mask.transform_origin) / mask.scale;
-}
-
-// Where a point of a layer's source lands in the frame, applying the layer's transform.
-fn mask_destination(mask: Mask, source_point: vec2<f32>) -> vec2<f32> {
-    return mask.transform_origin + (source_point - mask.transform_origin) * mask.scale
-        + mask.translation;
-}
-
-// Where a layer's source is sampled for a source point: held half a texel inside the texels the
-// layer covers and inside the frame, so a stretched edge repeats the layer's last texels rather
-// than blending them with whatever lies past it. A pixel centre of an untransformed layer is
-// already inside, so its sample does not move.
-fn mask_texel(mask: Mask, source_point: vec2<f32>) -> vec2<f32> {
-    let low = max(floor(mask.source_bounds.origin), vec2<f32>(0.0)) + 0.5;
-    let high = min(
-        ceil(mask.source_bounds.origin + mask.source_bounds.size),
-        globals.viewport_size,
-    ) - 0.5;
-    return clamp(source_point, low, max(low, high));
-}
-
-// How much of a destination pixel a layer covers, counting only the part of its source inside
-// the frame. An untransformed layer keeps the frame's pixel grid, so a pixel is in or out. A
-// transformed one covers each pixel as far as its transformed bounds overlap it, which smooths
-// the edge `mask_texel` leaves hard.
-fn mask_edge(mask: Mask, destination_point: vec2<f32>, source_point: vec2<f32>) -> f32 {
-    let source_start = max(mask.source_bounds.origin, vec2<f32>(0.0));
-    let source_end = min(
-        mask.source_bounds.origin + mask.source_bounds.size,
-        globals.viewport_size,
-    );
-    if (mask.scale == 1.0 && all(mask.translation == vec2<f32>(0.0))) {
-        if (any(source_point < source_start) || any(source_point >= source_end)) {
-            return 0.0;
-        }
-        return 1.0;
-    }
-    let start = mask_destination(mask, source_start);
-    let end = mask_destination(mask, source_end);
-    let overlap = clamp(
-        min(destination_point + 0.5, end) - max(destination_point - 0.5, start),
-        vec2<f32>(0.0),
-        vec2<f32>(1.0),
-    );
-    return overlap.x * overlap.y;
-}
-
-// How much of a layer reaches a destination pixel: nothing outside the source or the frame, a
-// share of the pixel along a transformed edge, and that share faded by the edge fades.
-fn mask_coverage(mask: Mask, destination_point: vec2<f32>, source_point: vec2<f32>) -> f32 {
-    let coverage = mask_edge(mask, destination_point, source_point);
-    if (coverage <= 0.0) {
-        return 0.0;
-    }
-
-    let top = source_point.y - mask.fade_bounds.origin.y;
-    let bottom = mask.fade_bounds.origin.y + mask.fade_bounds.size.y - source_point.y;
-
-    var fade = 1.0;
-    if (mask.fade_top > 0.0) {
-        fade = min(fade, smoothstep(0.0, mask.fade_top, top));
-    }
-    if (mask.fade_bottom > 0.0) {
-        fade = min(fade, smoothstep(0.0, mask.fade_bottom, bottom));
-    }
-    if (mask.fade_left > 0.0) {
-        let left = source_point.x - mask.fade_bounds.origin.x;
-        fade = min(fade, smoothstep(0.0, mask.fade_left, left));
-    }
-    if (mask.fade_right > 0.0) {
-        let right = mask.fade_bounds.origin.x + mask.fade_bounds.size.x - source_point.x;
-        fade = min(fade, smoothstep(0.0, mask.fade_right, right));
-    }
-    // A layer clipped to rounded corners covers each pixel as far as it lies inside them,
-    // measured in frame pixels so the curve antialiases over one pixel at any scale.
-    let corners = mask.corners;
-    if (corners.top_left > 0.0 || corners.top_right > 0.0 || corners.bottom_right > 0.0
-        || corners.bottom_left > 0.0) {
-        let outside = quad_sdf(source_point, mask.clip, corners, mask.corner_smoothing);
-        fade *= saturate(0.5 - outside * mask.scale);
-    }
-
-    return coverage * fade;
+    return total / max(weight, 0.0001) * coverage * input.tail.y;
 }

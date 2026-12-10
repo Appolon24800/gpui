@@ -166,6 +166,7 @@ struct WgpuPipelines {
     /// Clears what the pass is scissored to, for the damage of a frame drawn over the last one.
     clear: wgpu::RenderPipeline,
     composite: wgpu::RenderPipeline,
+    moved: wgpu::RenderPipeline,
     masked: wgpu::RenderPipeline,
     /// Composites a layer blurred across only, running the gaussian down on the way.
     blurred: wgpu::RenderPipeline,
@@ -1551,7 +1552,20 @@ impl WgpuRendererCore {
         let composite = create_pipeline(
             "composite",
             "vs_mask",
-            "fs_mask",
+            "fs_mask_copy",
+            &layouts.globals,
+            &layouts.instances,
+            Some(&layouts.texture),
+            wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(premultiplied_target.clone())],
+            false,
+            &shader_module,
+        );
+
+        let moved = create_pipeline(
+            "moved",
+            "vs_mask",
+            "fs_mask_moved",
             &layouts.globals,
             &layouts.instances,
             Some(&layouts.texture),
@@ -1753,6 +1767,7 @@ impl WgpuRendererCore {
             blit,
             clear,
             composite,
+            moved,
             masked,
             blurred,
             quads,
@@ -1871,7 +1886,8 @@ impl WgpuRendererCore {
         let texture = self.filter_bind_group(source);
         let resources = self.resources();
         pass.set_pipeline(match composite {
-            Composite::Plain => &resources.pipelines.composite,
+            Composite::Copy => &resources.pipelines.composite,
+            Composite::Moved => &resources.pipelines.moved,
             Composite::Masked => &resources.pipelines.masked,
             Composite::Blurred => &resources.pipelines.blurred,
         });
@@ -1925,7 +1941,7 @@ impl WgpuRendererCore {
             None,
         );
         for source in &sources {
-            self.composite_layer(source, clip, Composite::Plain, &params, &mut pass);
+            self.composite_layer(source, clip, Composite::Copy, &params, &mut pass);
         }
         drop(pass);
         Ok(target)
@@ -5149,11 +5165,17 @@ impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
     }
 }
 
-/// Which pipeline draws a closed layer back into what it was opened over.
-#[derive(Clone, Copy)]
+/// Which pipeline draws a closed layer back into what it was opened over. Each one runs what
+/// the layer needs and nothing more, since the composite of a layer the size of the frame runs
+/// its fragment shader for every pixel of the frame.
+#[derive(Clone, Copy, PartialEq)]
 enum Composite {
-    Plain,
-    /// The layer fades towards its edges.
+    /// The layer sits on the frame's pixel grid, and neither fades nor rounds: each pixel
+    /// copies its texel.
+    Copy,
+    /// The layer neither fades nor rounds, and goes back through a scale or a translation.
+    Moved,
+    /// The layer fades towards its edges or is clipped to rounded corners.
     Masked,
     /// The layer has been blurred across only, and the composite blurs it down.
     Blurred,
@@ -5161,9 +5183,10 @@ enum Composite {
 
 impl Composite {
     fn of(layer: LayerEffect) -> Self {
-        match layer.filter.masks() {
-            true => Self::Masked,
-            false => Self::Plain,
+        match (layer.filter.transforms(), layer.filter.masks()) {
+            (false, false) => Self::Copy,
+            (true, false) => Self::Moved,
+            (_, true) => Self::Masked,
         }
     }
 }
