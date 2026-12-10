@@ -77,6 +77,23 @@ impl PaddedBool32 {
     }
 }
 
+/// How far a scene had come when it was marked, for [`Scene::fade_since`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SceneMarker {
+    operations: usize,
+    effects: usize,
+    shadows: usize,
+    backdrops: usize,
+    quads: usize,
+    shaders: usize,
+    paths: usize,
+    underlines: usize,
+    monochrome_sprites: usize,
+    subpixel_sprites: usize,
+    polychrome_sprites: usize,
+    animations: usize,
+}
+
 /// A paint layer, whose primitives get one order between them once the outermost open layer
 /// closes.
 struct Layer {
@@ -772,6 +789,134 @@ impl Scene {
         }
     }
 
+    /// Takes a marker of how far the scene has come, for [`Scene::fade_since`].
+    pub(crate) fn marker(&self) -> SceneMarker {
+        SceneMarker {
+            operations: self.paint_operations.len(),
+            effects: self.effects.len(),
+            shadows: self.shadows.len(),
+            backdrops: self.backdrops.len(),
+            quads: self.quads.len(),
+            shaders: self.shaders.len(),
+            paths: self.paths.len(),
+            underlines: self.underlines.len(),
+            monochrome_sprites: self.monochrome_sprites.len(),
+            subpixel_sprites: self.subpixel_sprites.len(),
+            polychrome_sprites: self.polychrome_sprites.len(),
+            animations: self.animations.len(),
+        }
+    }
+
+    /// What was painted since `marker`.
+    pub(crate) fn operations_since(&self, marker: SceneMarker) -> &[PaintOperation] {
+        &self.paint_operations[marker.operations..]
+    }
+
+    /// Fades everything painted since the scene was at `marker`: the alpha of every colour
+    /// outside a filter is scaled by `fade` and the opacity of every filter by it, as what a
+    /// filter holds is painted without the opacity around it. A cached view paints unfaded and
+    /// is faded this way, so that what it painted can be painted again under any opacity.
+    pub(crate) fn fade_since(&mut self, marker: SceneMarker, fade: f32) {
+        let fade = fade.clamp(0., 1.);
+        for shadow in &mut self.shadows[marker.shadows..] {
+            shadow.color = shadow.color.opacity(fade);
+        }
+        for backdrop in &mut self.backdrops[marker.backdrops..] {
+            backdrop.opacity *= fade;
+        }
+        for quad in &mut self.quads[marker.quads..] {
+            quad.background = quad.background.opacity(fade);
+            quad.border_color = quad.border_color.opacity(fade);
+        }
+        for shader in &mut self.shaders[marker.shaders..] {
+            shader.opacity *= fade;
+        }
+        for path in &mut self.paths[marker.paths..] {
+            path.paint.color = path.paint.color.opacity(fade);
+        }
+        for underline in &mut self.underlines[marker.underlines..] {
+            underline.color = underline.color.opacity(fade);
+        }
+        for sprite in &mut self.monochrome_sprites[marker.monochrome_sprites..] {
+            sprite.color = sprite.color.opacity(fade);
+        }
+        for sprite in &mut self.subpixel_sprites[marker.subpixel_sprites..] {
+            sprite.color = sprite.color.opacity(fade);
+        }
+        for sprite in &mut self.polychrome_sprites[marker.polychrome_sprites..] {
+            sprite.opacity *= fade;
+        }
+        for animation in &mut self.animations[marker.animations..] {
+            animation.base_color = animation.base_color.opacity(fade);
+        }
+        for effect in &mut self.effects[marker.effects..] {
+            effect.filter.opacity *= fade;
+        }
+        let mut filters = 0usize;
+        for operation in &mut self.paint_operations[marker.operations..] {
+            match operation {
+                PaintOperation::Primitive(primitive) => {
+                    if filters == 0 {
+                        *primitive = primitive.clone().faded(fade);
+                    }
+                }
+                PaintOperation::StartFilter(.., filter) => {
+                    filter.opacity *= fade;
+                    filters += 1;
+                }
+                PaintOperation::EndFilter => filters = filters.saturating_sub(1),
+                PaintOperation::StartLayer(_)
+                | PaintOperation::EndLayer
+                | PaintOperation::StartSpan(..)
+                | PaintOperation::EndSpan => {}
+            }
+        }
+    }
+
+    /// Paints `recorded`, what a view painted unfaded on an earlier frame, again with the alpha
+    /// of every colour outside a filter scaled by `fade` and the opacity of every filter by it.
+    /// The orders are found again as a fresh paint finds them. `prev_scene` is the frame drawn
+    /// last, which holds the animations of the sprites among the operations.
+    pub(crate) fn replay_recorded(
+        &mut self,
+        recorded: &[PaintOperation],
+        prev_scene: &Scene,
+        fade: f32,
+    ) {
+        let fade = fade.clamp(0., 1.);
+        let mut filters = 0usize;
+        for operation in recorded {
+            match operation {
+                PaintOperation::Primitive(primitive) => {
+                    if let Some((mut sprite, animation)) = prev_scene.animated_sprite(primitive) {
+                        if filters == 0 {
+                            sprite.color = sprite.color.opacity(fade);
+                        }
+                        self.insert_animated_sprite(sprite, animation);
+                    } else if filters == 0 {
+                        self.insert_primitive(primitive.clone().faded(fade));
+                    } else {
+                        self.insert_primitive(primitive.clone());
+                    }
+                }
+                PaintOperation::StartLayer(_) => self.push_layer(),
+                PaintOperation::EndLayer => self.pop_layer(),
+                PaintOperation::StartFilter(bounds, transform_origin, content_mask, filter) => {
+                    let mut filter = *filter;
+                    filter.opacity *= fade;
+                    self.push_filter(*bounds, *transform_origin, *content_mask, filter);
+                    filters += 1;
+                }
+                PaintOperation::EndFilter => {
+                    self.pop_filter();
+                    filters = filters.saturating_sub(1);
+                }
+                PaintOperation::StartSpan(id, bounds) => self.push_span(*id, *bounds),
+                PaintOperation::EndSpan => self.pop_span(),
+            }
+        }
+    }
+
     /// Folds one event into the history.
     fn record(&mut self, event: TreeEvent, bounds: Bounds<ScaledPixels>) {
         let pair = |a: ScaledPixels, b: ScaledPixels| {
@@ -1003,6 +1148,7 @@ impl PrimitiveKind {
     }
 }
 
+#[derive(Clone)]
 pub(crate) enum PaintOperation {
     Primitive(Primitive),
     /// A paint layer opens, with how it went into the tree once it closed.

@@ -326,6 +326,12 @@ struct ViewElementState {
     /// prepaint range, so a replay needs both from the frame drawn last.
     painted: Option<u64>,
     cache_key: ViewElementCacheKey,
+    /// What the view painted, unfaded, kept once a frame other than the one that painted it
+    /// needs it faded, and let go when the view paints again.
+    recorded: Option<Vec<crate::scene::PaintOperation>>,
+    /// The fade the view's paint range of the frame drawn last carries, 1 when the view painted
+    /// it or replayed it as it was.
+    replayed_fade: f32,
     /// The entities the view accessed while it was last drawn, in any phase,
     /// restored when its prepaint is reused so the window stays subscribed.
     accessed_entities: FxHashSet<EntityId>,
@@ -341,6 +347,18 @@ struct ViewElementCacheKey {
     /// Where the view sat in its parent's layout before rounding, which moves the edges inside it
     /// without always moving its bounds.
     unrounded: Option<Unrounded>,
+}
+
+impl ViewElementCacheKey {
+    /// Whether what was painted under this key's opacity shows right under `opacity`: under the
+    /// same one, or, from an opacity of one, faded to any other above zero. A view painted under
+    /// another opacity than one was asked for one it could not fade to, zero or none at all, and
+    /// paints again under any other. The two are compared by bits so that a NaN opacity still
+    /// matches itself and the view keeps using its cache.
+    fn fades_to(&self, opacity: f32) -> bool {
+        self.opacity.to_bits() == opacity.to_bits()
+            || (self.opacity == 1. && opacity.is_finite() && opacity > 0. && opacity <= 1.)
+    }
 }
 
 #[cfg(not(gpui_hot_reload))]
@@ -564,14 +582,13 @@ fn prepaint_view(
 
                 // A replay does not restore the accessibility nodes the view's elements push
                 // while they prepaint, and the tree is built anew each frame, so a screen reader
-                // would lose the view. Opacity is compared by bits so that a NaN opacity still
-                // matches itself and the view keeps using its cache.
+                // would lose the view.
                 if let Some(mut element_state) = element_state
                     && element_state.cache_key.bounds == bounds
                     && element_state.cache_key.content_mask == content_mask
                     && element_state.cache_key.text_style == text_style
                     && element_state.cache_key.rem_size == rem_size
-                    && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
+                    && element_state.cache_key.fades_to(opacity)
                     && element_state.cache_key.unrounded == unrounded
                     && !window.dirty_views.contains(&entity_id)
                     && !window.refreshing
@@ -619,6 +636,8 @@ fn prepaint_view(
                         paint_range: PaintIndex::default()..PaintIndex::default(),
                         frame: window.drawn_frames,
                         painted: None,
+                        recorded: None,
+                        replayed_fade: 1.,
                         cache_key: ViewElementCacheKey {
                             bounds,
                             content_mask,
@@ -669,18 +688,55 @@ fn paint_view(
 
                     // Prepaint can only predict the opacity paint applies: an ancestor's
                     // hover or drag-over style depends on this frame's hit test, which
-                    // isn't known until prepaint finishes. The key records what was
-                    // actually painted, and output replayed under a different opacity is
-                    // redrawn on the next frame.
+                    // isn't known until prepaint finishes.
+                    let faded = opacity.is_finite() && opacity > 0. && opacity < 1.;
                     if let Some(element) = element {
-                        let ((), accessed_entities) =
-                            cx.detect_accessed_entities(|cx| element.paint(window, cx));
+                        // Under a partial opacity the view paints unfaded and what it painted
+                        // is faded in place, so every frame after it, under any opacity, replays
+                        // what it painted rather than rendering the view again: an ancestor's
+                        // fade moves on every frame of it.
+                        let marker = window.scene_marker();
+                        let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
+                            if faded {
+                                window.paint_unfaded(|window| element.paint(window, cx))
+                            } else {
+                                element.paint(window, cx)
+                            }
+                        });
+                        element_state.recorded =
+                            faded.then(|| window.painted_since(marker).to_vec());
+                        if let Some(fade) = faded.then_some(opacity) {
+                            window.fade_painted_since(marker, fade);
+                        }
+                        element_state.replayed_fade = if faded { opacity } else { 1. };
                         element_state.accessed_entities.extend(accessed_entities);
-                        element_state.cache_key.opacity = opacity;
+                        element_state.cache_key.opacity = if faded { 1. } else { opacity };
                     } else {
-                        window.reuse_paint(element_state.paint_range.clone());
-                        if element_state.cache_key.opacity.to_bits() != opacity.to_bits() {
-                            window.request_animation_frame();
+                        // The replay is faded to the opacity of this frame. It comes from the
+                        // copy taken unfaded: faded again and again, it would drift.
+                        let fade = match element_state.cache_key.opacity == 1.
+                            && opacity.is_finite()
+                            && opacity > 0.
+                        {
+                            true => opacity.clamp(0., 1.),
+                            false => 1.,
+                        };
+                        if fade == element_state.replayed_fade {
+                            window.reuse_paint(element_state.paint_range.clone());
+                        } else {
+                            if element_state.recorded.is_none() {
+                                element_state.recorded = Some(
+                                    window
+                                        .painted_operations(element_state.paint_range.clone())
+                                        .to_vec(),
+                                );
+                            }
+                            window.reuse_paint_faded(
+                                element_state.paint_range.clone(),
+                                element_state.recorded.as_deref().unwrap_or_default(),
+                                fade,
+                            );
+                            element_state.replayed_fade = fade;
                         }
                     }
 
@@ -952,32 +1008,77 @@ mod tests {
     }
 
     #[crate::test]
-    fn a_cached_view_replayed_under_a_new_opacity_renders_on_the_next_frame(
-        cx: &mut TestAppContext,
-    ) {
+    fn a_cached_view_under_a_new_opacity_replays_faded(cx: &mut TestAppContext) {
         let drawn = Drawn::open(cx);
         let pane = drawn.shell.read_with(cx, |shell, _| shell.pane.clone());
         let pane_renders = |cx: &mut TestAppContext| pane.read_with(cx, |pane, _| pane.renders);
-        let before = pane_renders(cx);
+        let show = |cx: &mut TestAppContext, opacity: f32| {
+            drawn.shell.update(cx, |shell, cx| {
+                shell.opacity = opacity;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.update_window(drawn.window.into(), |_, window, cx| {
+                if window.invalidator.is_dirty() {
+                    window.draw(cx).clear(cx);
+                }
+            })
+            .expect("the window is open");
+        };
 
-        drawn.shell.update(cx, |shell, cx| {
-            shell.opacity = 0.5;
-            cx.notify();
-        });
-        // The pane replays on the frame the shell renders in, and asks for the next one.
-        cx.run_until_parked();
-        cx.update_window(drawn.window.into(), |_, window, cx| {
-            if window.invalidator.is_dirty() {
-                window.draw(cx).clear(cx);
-            }
-        })
-        .expect("the window is open");
-        assert_eq!(
-            pane_renders(cx),
-            before + 1,
-            "the pane renders under the new opacity"
-        );
+        // The alpha of every quad the pane's leaves drew.
+        let alphas = |cx: &mut TestAppContext| {
+            cx.update_window(drawn.window.into(), |_, window, _| {
+                window
+                    .rendered_frame
+                    .scene
+                    .quads
+                    .iter()
+                    .filter(|quad| quad.bounds.origin.x.0 >= 100.)
+                    .map(|quad| quad.background.solid.a)
+                    .collect::<Vec<_>>()
+            })
+            .expect("the window is open")
+        };
+
+        // Through a fade out and back in, frame by frame, the pane keeps its cache, and what it
+        // recorded draws at each opacity exactly as a render under it would.
+        let before = pane_renders(cx);
+        for opacity in [0.5, 0.25, 0.1, 0.4, 0.9, 0.5] {
+            show(cx, opacity);
+            assert_eq!(
+                pane_renders(cx),
+                before,
+                "the pane keeps its cache under opacity {opacity}"
+            );
+            assert_eq!(alphas(cx), vec![opacity; 4], "under opacity {opacity}");
+        }
+        // Back at an opacity of one it replays what it painted, unfaded.
+        show(cx, 1.);
+        assert_eq!(pane_renders(cx), before, "the pane back at one");
+        assert_eq!(alphas(cx), vec![1.; 4]);
+        // Under no opacity at all a view paints nothing, as a render of it would.
+        show(cx, 0.);
+        assert_eq!(pane_renders(cx), before + 1, "the pane under no opacity");
         assert_eq!(drawn.shown(cx), drawn.refreshed(cx));
+
+        // Painted clear, it paints once more under an opacity again. The reference of each step
+        // is a refresh, which paints the pane once more.
+        let mut before = pane_renders(cx);
+        for (opacity, renders) in [(0.6, 1), (0.9, 0), (0.3, 0), (0.8, 0), (0.8, 0), (1., 0)] {
+            show(cx, opacity);
+            assert_eq!(
+                pane_renders(cx),
+                before + renders,
+                "the pane under opacity {opacity}"
+            );
+            assert_eq!(
+                drawn.shown(cx),
+                drawn.refreshed(cx),
+                "under opacity {opacity}"
+            );
+            before = pane_renders(cx);
+        }
     }
 
     #[crate::test]

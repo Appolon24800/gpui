@@ -4833,6 +4833,65 @@ impl Window {
     }
 
     pub(crate) fn reuse_paint(&mut self, range: Range<PaintIndex>) {
+        let operations = self.reuse_paint_around(range);
+        self.next_frame
+            .scene
+            .replay(operations, &self.rendered_frame.scene);
+    }
+
+    /// [`Self::reuse_paint`] with `recorded`, what the view painted unfaded, painted again faded
+    /// by `fade`.
+    pub(crate) fn reuse_paint_faded(
+        &mut self,
+        range: Range<PaintIndex>,
+        recorded: &[crate::scene::PaintOperation],
+        fade: f32,
+    ) {
+        self.reuse_paint_around(range);
+        self.next_frame
+            .scene
+            .replay_recorded(recorded, &self.rendered_frame.scene, fade);
+    }
+
+    /// What a view painted on the frame drawn last, in `range`.
+    pub(crate) fn painted_operations(
+        &self,
+        range: Range<PaintIndex>,
+    ) -> &[crate::scene::PaintOperation] {
+        &self.rendered_frame.scene.paint_operations[range.start.scene_index..range.end.scene_index]
+    }
+
+    /// Takes a marker of the scene being painted, for [`Self::fade_painted_since`].
+    pub(crate) fn scene_marker(&self) -> crate::scene::SceneMarker {
+        self.next_frame.scene.marker()
+    }
+
+    /// What was painted into the scene being painted since `marker`.
+    pub(crate) fn painted_since(
+        &self,
+        marker: crate::scene::SceneMarker,
+    ) -> &[crate::scene::PaintOperation] {
+        self.next_frame.scene.operations_since(marker)
+    }
+
+    /// Fades what was painted since `marker` by `fade`.
+    pub(crate) fn fade_painted_since(&mut self, marker: crate::scene::SceneMarker, fade: f32) {
+        self.next_frame.scene.fade_since(marker, fade);
+    }
+
+    /// Paints with no opacity from the elements around, for a cached view that is faded as a
+    /// whole afterwards. This method should only be called as part of the paint phase of element
+    /// drawing.
+    pub(crate) fn paint_unfaded<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.invalidator.debug_assert_paint();
+        let outer_opacity = self.element_opacity;
+        self.element_opacity = 1.;
+        let result = f(self);
+        self.element_opacity = outer_opacity;
+        result
+    }
+
+    fn reuse_paint_around(&mut self, range: Range<PaintIndex>) -> Range<usize> {
         // Cached elements still exist in the frame even when their paint methods don't run.
         #[cfg(any(test, feature = "test-support"))]
         for (selector, bounds) in &self.rendered_frame.debug_bounds_records
@@ -4876,12 +4935,10 @@ impl Window {
                 [range.start.tab_handle_index..range.end.tab_handle_index],
         );
 
+        let operations = range.start.scene_index..range.end.scene_index;
         self.text_system
             .reuse_layouts(range.start.line_layout_index..range.end.line_layout_index);
-        self.next_frame.scene.replay(
-            range.start.scene_index..range.end.scene_index,
-            &self.rendered_frame.scene,
-        );
+        operations
     }
 
     /// Push a text style onto the stack, and call a function with that style active.
@@ -12254,15 +12311,16 @@ mod tests {
         let inside = point(px(50.), px(50.));
         let beside = point(px(250.), px(50.));
 
-        // Changing the wrapper's opacity redraws the child; unchanged opacity reuses it.
+        // Changing the wrapper's opacity fades what the child recorded; unchanged opacity
+        // replays it as it is.
         let move_outside = |_: &mut Root, window: &mut Window, cx: &mut Context<Root>| {
             window.simulate_mouse_move(outside, cx)
         };
         assert_eq!(update_and_draw(window, &child, cx, move_outside), (1., 1));
         assert_eq!(update_and_draw(window, &child, cx, |_, _, _| {}), (1., 1));
         let fade = |root: &mut Root, _: &mut Window, _: &mut Context<Root>| root.opacity = 0.5;
-        assert_eq!(update_and_draw(window, &child, cx, fade), (0.5, 2));
-        assert_eq!(update_and_draw(window, &child, cx, |_, _, _| {}), (0.5, 2));
+        assert_eq!(update_and_draw(window, &child, cx, fade), (0.5, 1));
+        assert_eq!(update_and_draw(window, &child, cx, |_, _, _| {}), (0.5, 1));
 
         // Hover opacity applies when the mouse enters and leaves.
         let move_inside = |_: &mut Root, window: &mut Window, cx: &mut Context<Root>| {
