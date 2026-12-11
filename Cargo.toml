@@ -231,7 +231,7 @@ mime = "0.3.17"
 minidumper = "0.11"
 moka = { version = "0.12.10", features = ["sync"] }
 # Matches the revision wgpu pins, so custom shaders are validated by the parser that runs them.
-naga = { git = "https://github.com/Appolon24800/wgpu", rev = "2da8454f58762290e50629a3b7c02e0f2c856207", default-features = false }
+naga = { git = "https://github.com/Appolon24800/wgpu", rev = "bbdf0c2872fc5f85fb9e1f6c0d542aa7cc63e659", default-features = false }
 nanoid = "0.4"
 nbformat = "3.0.0"
 nix = "0.30"
@@ -534,7 +534,7 @@ web-sys = "0.3"
 web-time = "1.1.0"
 webpki-roots = "1.0.10"
 webrtc-sys = "0.3.23"
-wgpu = { git = "https://github.com/Appolon24800/wgpu", rev = "2da8454f58762290e50629a3b7c02e0f2c856207", default-features = false }
+wgpu = { git = "https://github.com/Appolon24800/wgpu", rev = "bbdf0c2872fc5f85fb9e1f6c0d542aa7cc63e659", default-features = false }
 which = "8"
 windows-core = "0.62"
 windows-registry = "0.6.0"

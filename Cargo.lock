@@ -1422,7 +1422,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1629,7 +1629,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2013,8 +2013,8 @@ dependencies = [
  "libc",
  "log",
  "rustversion",
- "windows-link 0.2.1",
- "windows-result 0.4.1",
+ "windows-link 0.1.3",
+ "windows-result 0.3.4",
 ]
 
 [[package]]
@@ -2133,7 +2133,7 @@ dependencies = [
  "log",
  "presser",
  "thiserror 2.0.20",
- "windows 0.62.2",
+ "windows 0.57.0",
 ]
 
 [[package]]
@@ -2636,7 +2636,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.62.2",
+ "windows-core 0.57.0",
 ]
 
 [[package]]
@@ -3350,7 +3350,7 @@ dependencies = [
 [[package]]
 name = "naga"
 version = "30.0.0"
-source = "git+https://github.com/Appolon24800/wgpu?rev=2da8454f58762290e50629a3b7c02e0f2c856207#2da8454f58762290e50629a3b7c02e0f2c856207"
+source = "git+https://github.com/Appolon24800/wgpu?rev=bbdf0c2872fc5f85fb9e1f6c0d542aa7cc63e659#bbdf0c2872fc5f85fb9e1f6c0d542aa7cc63e659"
 dependencies = [
  "arrayvec",
  "bit-set",
@@ -3375,7 +3375,7 @@ dependencies = [
 [[package]]
 name = "naga-types"
 version = "30.0.0"
-source = "git+https://github.com/Appolon24800/wgpu?rev=2da8454f58762290e50629a3b7c02e0f2c856207#2da8454f58762290e50629a3b7c02e0f2c856207"
+source = "git+https://github.com/Appolon24800/wgpu?rev=bbdf0c2872fc5f85fb9e1f6c0d542aa7cc63e659#bbdf0c2872fc5f85fb9e1f6c0d542aa7cc63e659"
 dependencies = [
  "hashbrown 0.17.1",
  "indexmap",
@@ -3451,7 +3451,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4880,7 +4880,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5614,7 +5614,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -6452,7 +6452,7 @@ checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 [[package]]
 name = "wgpu"
 version = "30.0.0"
-source = "git+https://github.com/Appolon24800/wgpu?rev=2da8454f58762290e50629a3b7c02e0f2c856207#2da8454f58762290e50629a3b7c02e0f2c856207"
+source = "git+https://github.com/Appolon24800/wgpu?rev=bbdf0c2872fc5f85fb9e1f6c0d542aa7cc63e659#bbdf0c2872fc5f85fb9e1f6c0d542aa7cc63e659"
 dependencies = [
  "arrayvec",
  "bitflags 2.13.1",
@@ -6480,7 +6480,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core"
 version = "30.0.0"
-source = "git+https://github.com/Appolon24800/wgpu?rev=2da8454f58762290e50629a3b7c02e0f2c856207#2da8454f58762290e50629a3b7c02e0f2c856207"
+source = "git+https://github.com/Appolon24800/wgpu?rev=bbdf0c2872fc5f85fb9e1f6c0d542aa7cc63e659#bbdf0c2872fc5f85fb9e1f6c0d542aa7cc63e659"
 dependencies = [
  "arrayvec",
  "bit-set",
@@ -6515,7 +6515,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-apple"
 version = "30.0.0"
-source = "git+https://github.com/Appolon24800/wgpu?rev=2da8454f58762290e50629a3b7c02e0f2c856207#2da8454f58762290e50629a3b7c02e0f2c856207"
+source = "git+https://github.com/Appolon24800/wgpu?rev=bbdf0c2872fc5f85fb9e1f6c0d542aa7cc63e659#bbdf0c2872fc5f85fb9e1f6c0d542aa7cc63e659"
 dependencies = [
  "wgpu-hal",
 ]
@@ -6523,7 +6523,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-emscripten"
 version = "30.0.0"
-source = "git+https://github.com/Appolon24800/wgpu?rev=2da8454f58762290e50629a3b7c02e0f2c856207#2da8454f58762290e50629a3b7c02e0f2c856207"
+source = "git+https://github.com/Appolon24800/wgpu?rev=bbdf0c2872fc5f85fb9e1f6c0d542aa7cc63e659#bbdf0c2872fc5f85fb9e1f6c0d542aa7cc63e659"
 dependencies = [
  "wgpu-hal",
 ]
@@ -6531,7 +6531,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-linux-android-bsd"
 version = "30.0.0"
-source = "git+https://github.com/Appolon24800/wgpu?rev=2da8454f58762290e50629a3b7c02e0f2c856207#2da8454f58762290e50629a3b7c02e0f2c856207"
+source = "git+https://github.com/Appolon24800/wgpu?rev=bbdf0c2872fc5f85fb9e1f6c0d542aa7cc63e659#bbdf0c2872fc5f85fb9e1f6c0d542aa7cc63e659"
 dependencies = [
  "wgpu-hal",
 ]
@@ -6539,7 +6539,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-wasm"
 version = "30.0.0"
-source = "git+https://github.com/Appolon24800/wgpu?rev=2da8454f58762290e50629a3b7c02e0f2c856207#2da8454f58762290e50629a3b7c02e0f2c856207"
+source = "git+https://github.com/Appolon24800/wgpu?rev=bbdf0c2872fc5f85fb9e1f6c0d542aa7cc63e659#bbdf0c2872fc5f85fb9e1f6c0d542aa7cc63e659"
 dependencies = [
  "wgpu-hal",
 ]
@@ -6547,7 +6547,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-windows"
 version = "30.0.0"
-source = "git+https://github.com/Appolon24800/wgpu?rev=2da8454f58762290e50629a3b7c02e0f2c856207#2da8454f58762290e50629a3b7c02e0f2c856207"
+source = "git+https://github.com/Appolon24800/wgpu?rev=bbdf0c2872fc5f85fb9e1f6c0d542aa7cc63e659#bbdf0c2872fc5f85fb9e1f6c0d542aa7cc63e659"
 dependencies = [
  "wgpu-hal",
 ]
@@ -6555,7 +6555,7 @@ dependencies = [
 [[package]]
 name = "wgpu-hal"
 version = "30.0.0"
-source = "git+https://github.com/Appolon24800/wgpu?rev=2da8454f58762290e50629a3b7c02e0f2c856207#2da8454f58762290e50629a3b7c02e0f2c856207"
+source = "git+https://github.com/Appolon24800/wgpu?rev=bbdf0c2872fc5f85fb9e1f6c0d542aa7cc63e659#bbdf0c2872fc5f85fb9e1f6c0d542aa7cc63e659"
 dependencies = [
  "android_system_properties",
  "arrayvec",
@@ -6607,7 +6607,7 @@ dependencies = [
 [[package]]
 name = "wgpu-naga-bridge"
 version = "30.0.0"
-source = "git+https://github.com/Appolon24800/wgpu?rev=2da8454f58762290e50629a3b7c02e0f2c856207#2da8454f58762290e50629a3b7c02e0f2c856207"
+source = "git+https://github.com/Appolon24800/wgpu?rev=bbdf0c2872fc5f85fb9e1f6c0d542aa7cc63e659#bbdf0c2872fc5f85fb9e1f6c0d542aa7cc63e659"
 dependencies = [
  "naga",
  "wgpu-types",
@@ -6616,7 +6616,7 @@ dependencies = [
 [[package]]
 name = "wgpu-sync"
 version = "30.0.0"
-source = "git+https://github.com/Appolon24800/wgpu?rev=2da8454f58762290e50629a3b7c02e0f2c856207#2da8454f58762290e50629a3b7c02e0f2c856207"
+source = "git+https://github.com/Appolon24800/wgpu?rev=bbdf0c2872fc5f85fb9e1f6c0d542aa7cc63e659#bbdf0c2872fc5f85fb9e1f6c0d542aa7cc63e659"
 dependencies = [
  "cfg-if",
  "lock_api",
@@ -6629,7 +6629,7 @@ dependencies = [
 [[package]]
 name = "wgpu-types"
 version = "30.0.0"
-source = "git+https://github.com/Appolon24800/wgpu?rev=2da8454f58762290e50629a3b7c02e0f2c856207#2da8454f58762290e50629a3b7c02e0f2c856207"
+source = "git+https://github.com/Appolon24800/wgpu?rev=bbdf0c2872fc5f85fb9e1f6c0d542aa7cc63e659#bbdf0c2872fc5f85fb9e1f6c0d542aa7cc63e659"
 dependencies = [
  "bitflags 2.13.1",
  "bytemuck",
@@ -6673,7 +6673,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
