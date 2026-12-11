@@ -87,6 +87,30 @@ impl WgpuAtlas {
         });
     }
 
+    /// One upload per dirty mask texture, before the first pass that samples it.
+    pub(crate) fn flush_masks(&self) {
+        if !cfg!(target_os = "android") {
+            return;
+        }
+        let mut state = self.0.lock();
+        let WgpuAtlasTextures { queue, storage, .. } = &mut state.backend;
+        for textures in [
+            &mut storage.monochrome_textures,
+            &mut storage.subpixel_textures,
+        ] {
+            // Keep a CPU copy only for the newest atlas of each kind. An older
+            // texture can still accept individual writes when a small tile fits.
+            for (index, atlas) in textures.iter_mut().rev().enumerate() {
+                if let Some(masks) = &mut atlas.masks {
+                    masks.flush(queue, &atlas.texture);
+                    if index > 0 {
+                        atlas.masks = None;
+                    }
+                }
+            }
+        }
+    }
+
     /// How many times a tile has been removed or the atlas cleared. A frame drawn after this
     /// changes cannot trust that a sprite naming the same tile shows the same pixels.
     pub fn removals(&self) -> u64 {
@@ -225,6 +249,8 @@ impl WgpuAtlasTextures {
             },
             generation,
             allocator: BucketedAtlasAllocator::new(device_size_to_etagere(size)),
+            masks: (cfg!(target_os = "android") && kind != AtlasTextureKind::Polychrome)
+                .then(|| MaskPixels::new(texture.size(), format)),
             format,
             texture,
             view,
@@ -248,37 +274,28 @@ impl WgpuAtlasTextures {
         }
     }
 
-    /// Writes a tile's pixels straight into the queue, which stages its own copy for the next
-    /// submission, so the bytes are never held a second time while they wait for a frame.
+    /// Batch glyph and icon masks on Android. Cover images go straight to the queue.
     fn upload_texture(&mut self, id: AtlasTextureId, bounds: Bounds<DevicePixels>, bytes: &[u8]) {
-        let Some(texture) = self.storage.get(id) else {
+        let Some(texture) = self.storage[id.kind]
+            .textures
+            .get_mut(id.index as usize)
+            .and_then(Option::as_mut)
+        else {
             return;
         };
-        let bytes_per_pixel = texture.bytes_per_pixel();
+        let pixel = bytes_per_pixel(texture.format);
         let data = swizzle_upload_data(bytes, texture.format);
 
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d {
-                    x: bounds.origin.x.0 as u32,
-                    y: bounds.origin.y.0 as u32,
-                    z: 0,
-                },
-                aspect: wgpu::TextureAspect::All,
-            },
+        if let Some(masks) = &mut texture.masks {
+            masks.write(bounds, &data);
+            return;
+        }
+        write_region(
+            &self.queue,
+            &texture.texture,
+            bounds,
             &data,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(bounds.size.width.0 as u32 * bytes_per_pixel as u32),
-                rows_per_image: None,
-            },
-            wgpu::Extent3d {
-                width: bounds.size.width.0 as u32,
-                height: bounds.size.height.0 as u32,
-                depth_or_array_layers: 1,
-            },
+            bounds.size.width.0 as u32 * u32::from(pixel),
         );
     }
 }
@@ -320,7 +337,90 @@ impl WgpuAtlasStorage {
     }
 }
 
+/// A single staging allocation per glyph costs about a millisecond on some phone
+/// drivers. Keep the existing pixels between new tiles so a single write can span gaps.
+struct MaskPixels {
+    bytes: Vec<u8>,
+    stride: usize,
+    pixel: usize,
+    dirty: Option<Bounds<DevicePixels>>,
+}
+
+impl MaskPixels {
+    fn new(size: wgpu::Extent3d, format: wgpu::TextureFormat) -> Self {
+        let pixel = usize::from(bytes_per_pixel(format));
+        let stride = size.width as usize * pixel;
+        Self {
+            bytes: vec![0; stride * size.height as usize],
+            stride,
+            pixel,
+            dirty: None,
+        }
+    }
+
+    fn offset(&self, origin: Point<DevicePixels>) -> usize {
+        origin.y.0 as usize * self.stride + origin.x.0 as usize * self.pixel
+    }
+
+    fn write(&mut self, bounds: Bounds<DevicePixels>, data: &[u8]) {
+        let width = bounds.size.width.0 as usize * self.pixel;
+        let start = self.offset(bounds.origin);
+        for (row, src) in self.bytes[start..]
+            .chunks_mut(self.stride)
+            .zip(data.chunks_exact(width))
+        {
+            row[..width].copy_from_slice(src);
+        }
+        self.dirty = Some(self.dirty.map_or(bounds, |dirty| dirty.union(&bounds)));
+    }
+
+    fn flush(&mut self, queue: &wgpu::Queue, texture: &wgpu::Texture) {
+        let Some(bounds) = self.dirty.take() else {
+            return;
+        };
+        write_region(
+            queue,
+            texture,
+            bounds,
+            &self.bytes[self.offset(bounds.origin)..],
+            self.stride as u32,
+        );
+    }
+}
+
+/// Copy a tile or a region of the atlas, starting at its first byte in each row.
+fn write_region(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    bounds: Bounds<DevicePixels>,
+    data: &[u8],
+    stride: u32,
+) {
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            origin: wgpu::Origin3d {
+                x: bounds.origin.x.0 as u32,
+                y: bounds.origin.y.0 as u32,
+                z: 0,
+            },
+            ..texture.as_image_copy()
+        },
+        data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(stride),
+            rows_per_image: None,
+        },
+        wgpu::Extent3d {
+            width: bounds.size.width.0 as u32,
+            height: bounds.size.height.0 as u32,
+            depth_or_array_layers: 1,
+        },
+    );
+}
+
 struct WgpuAtlasTexture {
+    masks: Option<MaskPixels>,
     id: AtlasTextureId,
     generation: u64,
     allocator: BucketedAtlasAllocator,
@@ -346,20 +446,19 @@ impl WgpuAtlasTexture {
         Some(tile)
     }
 
-    fn bytes_per_pixel(&self) -> u8 {
-        match self.format {
-            wgpu::TextureFormat::R8Unorm => 1,
-            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm => 4,
-            _ => 4,
-        }
-    }
-
     fn decrement_ref_count(&mut self) {
         self.live_atlas_keys -= 1;
     }
 
     fn is_unreferenced(&self) -> bool {
         self.live_atlas_keys == 0
+    }
+}
+
+fn bytes_per_pixel(format: wgpu::TextureFormat) -> u8 {
+    match format {
+        wgpu::TextureFormat::R8Unorm => 1,
+        _ => 4,
     }
 }
 
@@ -417,6 +516,35 @@ mod tests {
                 .map_err(|error| anyhow::anyhow!("failed to request device: {error}"))?;
             Ok((Arc::new(device), Arc::new(queue)))
         })
+    }
+
+    #[test]
+    fn mask_upload_preserves_pixels_between_disjoint_tiles() {
+        let mut masks = MaskPixels::new(
+            wgpu::Extent3d {
+                width: 5,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            wgpu::TextureFormat::Bgra8Unorm,
+        );
+        let at = |x, y, width, height| Bounds {
+            origin: Point {
+                x: DevicePixels(x),
+                y: DevicePixels(y),
+            },
+            size: Size {
+                width: DevicePixels(width),
+                height: DevicePixels(height),
+            },
+        };
+        masks.write(at(2, 1, 1, 2), &[9; 8]);
+        masks.dirty = None;
+        masks.write(at(1, 1, 1, 2), &[3; 8]);
+        masks.write(at(3, 2, 1, 1), &[7; 4]);
+        assert_eq!(masks.dirty, Some(at(1, 1, 3, 2)));
+        assert_eq!(&masks.bytes[24..36], &[3, 3, 3, 3, 9, 9, 9, 9, 0, 0, 0, 0]);
+        assert_eq!(&masks.bytes[44..56], &[3, 3, 3, 3, 9, 9, 9, 9, 7, 7, 7, 7]);
     }
 
     #[test]

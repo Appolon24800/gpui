@@ -2279,6 +2279,11 @@ impl WgpuRendererCore {
     ) -> Result<Prerendered> {
         let scene = frame.scene;
         let plan = frame.plan;
+        let slot = *slots;
+        if !matches!(frame.kept[index], Kept::Fill(_)) {
+            *slots += 1;
+        }
+        let children_start = *slots;
         let mut inside = FxHashMap::default();
         for child in
             (0..scene.effects.len()).filter(|child| scene.effects[*child].parent == Some(index))
@@ -2297,22 +2302,19 @@ impl WgpuRendererCore {
             }
         }
 
-        // A layer the cache keeps without blurring is drawn straight into the texture the cache
-        // holds for it, since nothing after this pass moves it there.
-        let kept_view = match frame.kept[index] {
-            Kept::Fill(key) if !scene.effects[index].filter.blurs() => {
-                Some(self.claim_blurred_layer(key))
+        // A cached blur reads this source once and writes to its own cache texture.
+        // Every such layer can share a source because its children have finished and
+        // the main pass has not opened any of its own layers yet.
+        let view = match frame.kept[index] {
+            Kept::Fill(_) if scene.effects[index].filter.blurs() => {
+                self.filter_view(FilterTarget::Layer(0))
             }
-            _ => None,
+            Kept::Fill(key) => self.claim_blurred_layer(key),
+            _ => self.prerender_target(slot),
         };
-        let view = match kept_view {
-            Some(view) => view,
-            None => {
-                let view = self.prerender_target(*slots);
-                *slots += 1;
-                view
-            }
-        };
+        // The parent consumes all of its children's scratch textures in this pass.
+        // Only its own result has to survive for the next composite.
+        *slots = children_start;
         let need = plan.need[index];
         {
             let mut pass = self.resume_pass(
@@ -3411,6 +3413,7 @@ impl WgpuRendererCore {
             0,
             bytemuck::bytes_of(&globals),
         );
+        self.atlas.flush_masks();
         self.prepare_texture_bind_groups(scene);
         // Without the depth pre-pass the frame takes no depth attachment, as no fork pass does.
         let depth_view = match DEPTH_PREPASS {
