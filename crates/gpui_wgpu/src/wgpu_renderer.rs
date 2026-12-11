@@ -30,11 +30,13 @@ const INSTANCE_DATA_SETTLE: Duration = Duration::from_secs(5);
 
 /// How long an offscreen target may go unused before its memory is given back. A frame with a
 /// blur, layer or path on screen touches its targets every time, so only targets that nothing
-/// on screen draws through are released. A phone keeps them longer: making a target again costs
-/// a mobile driver several milliseconds, which the first frame of the next menu or sheet to open
-/// pays, a beat after the last one closed.
+/// on screen draws through are released. A phone keeps them much longer: mapping a target again
+/// costs a mobile driver a few milliseconds, and a player with blurred layers needs about
+/// twenty, so the first frame after they went would pay half a frame's budget and more. The
+/// platform gives them back at once when the window goes to the background or the system runs
+/// short of memory, through [`WgpuRenderer::release_offscreen_targets`].
 const IDLE_RELEASE: Duration = match cfg!(target_os = "android") {
-    true => Duration::from_secs(30),
+    true => Duration::from_secs(600),
     false => Duration::from_secs(2),
 };
 
@@ -690,6 +692,11 @@ impl WgpuResources {
         for view in released {
             self.filter_bind_groups.borrow_mut().remove(&view);
         }
+    }
+
+    /// Lets go of every offscreen target, drawn through a moment ago or not.
+    fn release_targets(&mut self) {
+        self.invalidate_intermediate_textures();
     }
 }
 
@@ -2599,6 +2606,21 @@ impl WgpuRendererCore {
             used: self.frame_time,
         });
         view
+    }
+
+    /// Lets go of every target a layer is drawn ahead into or kept in, drawn through a moment
+    /// ago or not.
+    fn release_targets(&mut self) {
+        let bind_groups = &self.resources.filter_bind_groups;
+        for target in self.prerender_targets.drain(..) {
+            bind_groups.borrow_mut().remove(&target.view);
+            target.texture.destroy();
+        }
+        for kept in self.blurred_layers.drain(..) {
+            bind_groups.borrow_mut().remove(&kept.image.view);
+            kept.image.texture.destroy();
+        }
+        self.resources.release_targets();
     }
 
     /// Lets go of kept layers that have idled as long as offscreen targets may, and of the
@@ -4788,6 +4810,21 @@ impl WgpuRenderer {
         // frees whatever the last frame released.
         if let Err(error) = resources.device.poll(wgpu::PollType::Poll) {
             warn!("Failed to poll device after releasing idle targets: {error:?}");
+        }
+    }
+
+    /// Frees every offscreen target the renderer keeps, used a moment ago or not, for a window
+    /// that goes to the background or whose system is short of memory. A frame that needs a
+    /// target makes it again.
+    pub fn release_offscreen_targets(&mut self) {
+        let Some(core) = self.core_mut() else {
+            return;
+        };
+        core.release_targets();
+        // A dropped texture is only freed when the device is next maintained, which a frame
+        // does on submit. With no frame coming, the device is polled here instead.
+        if let Err(error) = core.resources.device.poll(wgpu::PollType::Poll) {
+            warn!("Failed to poll device after releasing offscreen targets: {error:?}");
         }
     }
 
