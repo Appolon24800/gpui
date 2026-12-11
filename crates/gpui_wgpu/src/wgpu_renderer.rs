@@ -2680,10 +2680,7 @@ impl WgpuRendererCore {
 
     #[cfg(target_os = "android")]
     fn prewarm_idle_target(&mut self, scene: &Scene) {
-        if !scene.effects.is_empty()
-            || !scene.backdrops.is_empty()
-            || self.prewarm_target >= PREWARM_TARGETS.len()
-        {
+        if !scene.backdrops.is_empty() || self.prewarm_target >= PREWARM_TARGETS.len() {
             return;
         }
         let target = PREWARM_TARGETS[self.prewarm_target];
