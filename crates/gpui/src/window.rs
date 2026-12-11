@@ -34,14 +34,11 @@ use crate::interactive::TouchEvent;
 
 /// A gaussian is cut off after three standard deviations.
 const BLUR_REACH: f32 = 3.;
-/// The step the overscan past an edge grows and shrinks by, in device pixels, so the offscreen
-/// targets sized by it do not change with every pixel a blur's reach moves.
+/// The step the overscan past an edge grows by, in device pixels, so the offscreen targets sized
+/// by it do not change with every pixel a blur's reach moves.
 const OVERSCAN_STEP: i32 = 32;
 /// The most the frame is drawn past an edge, in logical pixels.
 const OVERSCAN_MOST: f32 = 128.;
-/// How many frames a wider overscan is kept once nothing needs it, so a backdrop that comes and
-/// goes, a toast or a hover, does not resize the offscreen targets every time.
-const OVERSCAN_HOLD: u8 = 60;
 use anyhow::{Context as _, Result, anyhow};
 use collections::{FxHashMap, FxHashSet};
 use derive_more::{Deref, DerefMut};
@@ -1281,8 +1278,6 @@ pub struct Window {
     /// How far past the right and bottom edges the frame is drawn, in device pixels, so a
     /// backdrop blur near them reads what lies there. See [`Scene::overscan`].
     backdrop_overscan: Size<DevicePixels>,
-    /// Frames left before a wider overscan than the last frame needed shrinks.
-    overscan_hold_frames: u8,
     /// How many scaled layers are open. Nothing inside one is drawn past the edges, since the
     /// scale could carry it back into the window.
     overscan_suppressed: usize,
@@ -2529,7 +2524,6 @@ impl Window {
             rem_size_override_stack: SmallVec::new(),
             viewport_size: content_size,
             backdrop_overscan: Size::default(),
-            overscan_hold_frames: 0,
             overscan_suppressed: 0,
             layout_engine: Some(TaffyLayoutEngine::new()),
             root: None,
@@ -5275,27 +5269,18 @@ impl Window {
         strips
     }
 
-    /// Moves the overscan towards what the last frame's backdrops needed: at once when it has
-    /// to grow, and after [`OVERSCAN_HOLD`] frames when it can shrink. A change redraws every
-    /// view, since a cached one was painted for the old edges.
+    /// Grows the overscan to what the last frame's backdrops needed, and never shrinks it again:
+    /// every offscreen target takes its size from it, and a mobile driver takes tens of
+    /// milliseconds to make them over, which a player closing over a page with a frosted bar of
+    /// its own, and opening again, made it do twice on every move. A change redraws every view,
+    /// since a cached one was painted for the old edges.
     fn settle_backdrop_overscan(&mut self) {
         let needed = self.required_backdrop_overscan(&self.rendered_frame.scene);
         let current = self.backdrop_overscan;
-        let settled = if needed.width > current.width || needed.height > current.height {
-            self.overscan_hold_frames = OVERSCAN_HOLD;
-            size(
-                current.width.max(needed.width),
-                current.height.max(needed.height),
-            )
-        } else if needed == current {
-            self.overscan_hold_frames = OVERSCAN_HOLD;
-            current
-        } else if self.overscan_hold_frames > 0 {
-            self.overscan_hold_frames -= 1;
-            current
-        } else {
-            needed
-        };
+        let settled = size(
+            current.width.max(needed.width),
+            current.height.max(needed.height),
+        );
         if settled != current {
             self.backdrop_overscan = settled;
             self.refreshing = true;
