@@ -420,6 +420,31 @@ fn register_gpu_wake(device: &wgpu::Device, queue: &wgpu::Queue) {
 /// How many full-size blurred layers the cache keeps between frames.
 const BLURRED_LAYERS_KEPT: usize = 8;
 
+#[cfg(target_os = "android")]
+const PREWARM_TARGETS: [FilterTarget; 21] = [
+    FilterTarget::Frame,
+    FilterTarget::Backdrop,
+    FilterTarget::Layer(0),
+    FilterTarget::Layer(1),
+    FilterTarget::Layer(2),
+    FilterTarget::Layer(3),
+    FilterTarget::Layer(4),
+    FilterTarget::Layer(5),
+    FilterTarget::Layer(6),
+    FilterTarget::Layer(7),
+    FilterTarget::Level(0),
+    FilterTarget::Level(1),
+    FilterTarget::Level(2),
+    FilterTarget::Level(3),
+    FilterTarget::Level(4),
+    FilterTarget::Level(5),
+    FilterTarget::Spread(0),
+    FilterTarget::Spread(1),
+    FilterTarget::Spread(2),
+    FilterTarget::Spread(3),
+    FilterTarget::Scratch,
+];
+
 /// How many frames the GPU timer can have in flight at once.
 const GPU_TIMER_SLOTS: usize = 4;
 
@@ -756,6 +781,8 @@ struct WgpuRendererCore {
     damage: damage::Tracker,
     /// The colour the kept copy of the frame was cleared to.
     cleared: Option<wgpu::Color>,
+    #[cfg(target_os = "android")]
+    prewarm_target: usize,
     /// Whether every frame drawn from its damage is checked against the same frame drawn whole,
     /// see [`Self::check_damage`].
     checks_damage: bool,
@@ -2651,6 +2678,19 @@ impl WgpuRendererCore {
         frame.map(|scratch| scratch.texture.clone())
     }
 
+    #[cfg(target_os = "android")]
+    fn prewarm_idle_target(&mut self, scene: &Scene) {
+        if !scene.effects.is_empty()
+            || !scene.backdrops.is_empty()
+            || self.prewarm_target >= PREWARM_TARGETS.len()
+        {
+            return;
+        }
+        let target = PREWARM_TARGETS[self.prewarm_target];
+        self.prewarm_target += 1;
+        let _ = self.filter_view(target);
+    }
+
     /// The view of one filter target, created at the surface's size (shrunk for a blur level) if
     /// no frame has drawn through it since it was last released.
     fn filter_view(&mut self, target: FilterTarget) -> wgpu::TextureView {
@@ -3107,6 +3147,8 @@ impl WgpuRendererCore {
             uses_texture_instance_data,
             frame_time: Instant::now(),
             frame_size: (0, 0),
+            #[cfg(target_os = "android")]
+            prewarm_target: 0,
             rendering_params,
             is_bgr: false,
             dual_source_blending,
@@ -3193,6 +3235,10 @@ impl WgpuRendererCore {
             self.resources.invalidate_intermediate_textures();
             self.blurred_layers.clear();
             self.prerender_targets.clear();
+            #[cfg(target_os = "android")]
+            {
+                self.prewarm_target = 0;
+            }
             self.frame_size = frame_size;
         }
         self.frame_time = Instant::now();
@@ -3912,6 +3958,8 @@ impl WgpuRendererCore {
         let now = self.frame_time;
         self.resources_mut().release_targets_idle_at(now);
         self.settle_instance_data(instance_offset, now);
+        #[cfg(target_os = "android")]
+        self.prewarm_idle_target(scene);
 
         Ok(submission)
     }
