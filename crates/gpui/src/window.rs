@@ -5287,8 +5287,11 @@ impl Window {
         }
     }
 
-    /// How far past the right and bottom edges a scene's backdrops read, in device pixels,
-    /// rounded up to [`OVERSCAN_STEP`] and capped at [`OVERSCAN_MOST`].
+    /// How far past its right and bottom edges a frame keeps for a scene's backdrops: the reach
+    /// of the widest blur among them, on both edges whether or not one lies there, in device
+    /// pixels, rounded up to [`OVERSCAN_STEP`] and capped at [`OVERSCAN_MOST`]. A page with a
+    /// frosted bar at an edge then already holds the room the player's frosted pills need past
+    /// the foot, so the first opening makes no target over.
     fn required_backdrop_overscan(&self, scene: &Scene) -> Size<DevicePixels> {
         let scale = self.scale_factor();
         let width = (self.viewport_size.width.0 * scale).round();
@@ -5297,8 +5300,7 @@ impl Window {
             Point::default(),
             size(ScaledPixels(width), ScaledPixels(height)),
         );
-        let mut right = 0f32;
-        let mut bottom = 0f32;
+        let mut reach = 0f32;
         for backdrop in &scene.backdrops {
             if backdrop.blur <= 0. || backdrop.opacity <= 0. {
                 continue;
@@ -5310,16 +5312,14 @@ impl Window {
             if shown.is_empty() {
                 continue;
             }
-            let reach = (backdrop.blur * BLUR_REACH).ceil();
-            right = right.max(shown.right().0 + reach - width);
-            bottom = bottom.max(shown.bottom().0 + reach - height);
+            reach = reach.max((backdrop.blur * BLUR_REACH).ceil());
         }
         let most = (OVERSCAN_MOST * scale).ceil() as i32;
-        let step = |past: f32| {
-            let steps = (past / OVERSCAN_STEP as f32).ceil().max(0.) as i32;
-            DevicePixels((steps * OVERSCAN_STEP).min(most))
-        };
-        size(step(right), step(bottom))
+        let steps = (reach / OVERSCAN_STEP as f32).ceil().max(0.) as i32;
+        size(
+            DevicePixels((steps * OVERSCAN_STEP).min(most)),
+            DevicePixels((steps * OVERSCAN_STEP).min(most)),
+        )
     }
 
     /// Provide elements in the called function with a new namespace in which their identifiers must be unique.
