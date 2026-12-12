@@ -1,9 +1,9 @@
 use crate::{
-    self as gpui, AbsoluteLength, AlignContent, AlignItems, AlignSelf, BorderStyle, CursorStyle,
-    DefiniteLength, Display, Fill, FlexDirection, FlexWrap, Font, FontFeatures, FontStyle,
-    FontWeight, GridPlacement, GridTemplate, GridTemplateMinSize, Hsla, JustifyContent, Length,
-    LetterSpacing, Pixels, SharedString, StrikethroughStyle, StyleRefinement, TextAlign,
-    TextOverflow, TextShadow, TextStyleRefinement, UnderlineStyle, WhiteSpace, px, relative, rems,
+    AbsoluteLength, AlignContent, AlignItems, AlignSelf, BorderStyle, CursorStyle, DefiniteLength,
+    Display, Fill, FlexDirection, FlexWrap, Font, FontFeatures, FontStyle, FontWeight,
+    GridPlacement, GridTemplate, GridTemplateMinSize, Hsla, JustifyContent, Length, LetterSpacing,
+    Pixels, SharedString, StrikethroughStyle, StyleRefinement, TextAlign, TextOverflow, TextShadow,
+    TextStyleRefinement, UnderlineStyle, WhiteSpace, px, relative, rems,
 };
 pub use gpui_macros::{
     border_style_methods, box_shadow_style_methods, cursor_style_methods, margin_style_methods,
@@ -135,9 +135,10 @@ pub trait Styled: Sized {
     }
 
     /// Sets the truncate to prevent text from wrapping and truncate overflowing text with an ellipsis (…) if needed.
+    /// Only the width is clipped, so descenders reaching below a tight line height stay whole.
     /// [Docs](https://tailwindcss.com/docs/text-overflow#truncate)
     fn truncate(self) -> Self {
-        self.overflow_hidden().whitespace_nowrap().text_ellipsis()
+        self.overflow_x_hidden().whitespace_nowrap().text_ellipsis()
     }
 
     /// Sets number of lines to show before truncating the text.
@@ -598,15 +599,6 @@ pub trait Styled: Sized {
             "layer translation must be finite"
         );
         self.style().filter.get_or_insert_default().translate = Some(translation);
-        self
-    }
-
-    /// Shows this element and its subtree as one composited image at `opacity`, from 0 to 1,
-    /// without changing layout. Unlike [`Self::opacity`], nothing is baked into the primitives,
-    /// so a layer kept from an earlier frame stays kept while it fades. Only the wgpu renderer
-    /// applies it yet.
-    fn layer_opacity(mut self, opacity: f32) -> Self {
-        self.style().filter.get_or_insert_default().opacity = Some(opacity);
         self
     }
 

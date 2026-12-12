@@ -594,6 +594,8 @@ struct TextLayoutInner {
     line_height: Pixels,
     wrap_width: Option<Pixels>,
     truncate_width: Option<Pixels>,
+    /// Whether the text overflow style cut the text short, so the lines hold less than it.
+    truncated: bool,
     size: Option<Size<Pixels>>,
     bounds: Option<Bounds<Pixels>>,
 }
@@ -602,7 +604,8 @@ struct TextLayoutInner {
 /// painting.
 pub(crate) struct TextMeasure {
     text: SharedString,
-    runs: Vec<TextRun>,
+    /// Inline for the single run of plain text, which would otherwise allocate on every frame.
+    runs: SmallVec<[TextRun; 1]>,
     text_style: TextStyle,
     font_size: Pixels,
     line_height: Pixels,
@@ -707,7 +710,7 @@ impl TextMeasure {
             return size;
         }
 
-        let (text, runs) = if let Some(truncate_width) = truncate_width {
+        let (clipped, runs) = if let Some(truncate_width) = truncate_width {
             if let Some(max_lines) = text_style.line_clamp
                 && let Some(wrap_width) = wrap_width
             {
@@ -752,6 +755,8 @@ impl TextMeasure {
         } else {
             (text.clone(), Cow::Borrowed(runs.as_slice()))
         };
+        let truncated = truncate_width.is_some() && clipped != *text;
+        let text = clipped;
         let len = text.len();
 
         // Text that fails to shape is measured as empty.
@@ -781,6 +786,7 @@ impl TextMeasure {
                 line_height,
                 wrap_width,
                 truncate_width,
+                truncated,
                 size: Some(size),
                 bounds: None,
             });
@@ -805,6 +811,7 @@ impl TextLayoutInner {
             line_height: self.line_height,
             wrap_width: self.wrap_width,
             truncate_width: self.truncate_width,
+            truncated: self.truncated,
             size: self.size,
             bounds: None,
         }
@@ -841,10 +848,9 @@ impl TextLayout {
                 .to_pixels(font_size.into(), window.rem_size()),
         );
 
-        let runs = if let Some(runs) = runs {
-            runs
-        } else {
-            vec![text_style.to_run(text.len())]
+        let runs = match runs {
+            Some(runs) => SmallVec::from_vec(runs),
+            None => smallvec::smallvec![text_style.to_run(text.len())],
         };
         TextMeasure {
             text,
@@ -1065,6 +1071,15 @@ impl TextLayout {
         self.0.borrow().as_ref().unwrap().len
     }
 
+    /// Whether the text overflow style cut the text short, such as a line that ends in an
+    /// ellipsis. False before the text is measured.
+    pub fn truncated(&self) -> bool {
+        self.0
+            .borrow()
+            .as_ref()
+            .is_some_and(|inner| inner.truncated)
+    }
+
     /// The text for this layout.
     pub fn text(&self) -> String {
         self.0
@@ -1280,9 +1295,9 @@ impl Element for InteractiveText {
                         window.on_mouse_event(
                             move |event: &MouseUpEvent, phase, window: &mut Window, cx| {
                                 if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
-                                    if let Ok(mouse_up_index) =
-                                        text_layout.index_for_position(event.position)
-                                    {
+                                    if let Ok(mouse_up_index) = text_layout.index_for_position(
+                                        as_recorded(event.position, &hitbox, window),
+                                    ) {
                                         click_listener(
                                             &clickable_ranges,
                                             InteractiveTextClickEvent {
@@ -1304,8 +1319,9 @@ impl Element for InteractiveText {
                         window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _| {
                             if phase == DispatchPhase::Bubble
                                 && hitbox.is_hovered(window)
-                                && let Ok(mouse_down_index) =
-                                    text_layout.index_for_position(event.position)
+                                && let Ok(mouse_down_index) = text_layout.index_for_position(
+                                    as_recorded(event.position, &hitbox, window),
+                                )
                             {
                                 mouse_down.set(Some(mouse_down_index));
                                 window.refresh();
@@ -1322,7 +1338,9 @@ impl Element for InteractiveText {
                     move |event: &MouseMoveEvent, phase, window, cx| {
                         if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
                             let current = hovered_index.get();
-                            let updated = text_layout.index_for_position(event.position).ok();
+                            let updated = text_layout
+                                .index_for_position(as_recorded(event.position, &hitbox, window))
+                                .ok();
                             if current != updated {
                                 hovered_index.set(updated);
                                 if let Some(hover_listener) = hover_listener.as_ref() {
@@ -1339,9 +1357,14 @@ impl Element for InteractiveText {
                     let build_tooltip = Rc::new({
                         let tooltip_is_hoverable = false;
                         let text_layout = text_layout.clone();
+                        let hitbox = hitbox.clone();
                         move |window: &mut Window, cx: &mut App| {
                             text_layout
-                                .index_for_position(window.mouse_position())
+                                .index_for_position(as_recorded(
+                                    window.mouse_position(),
+                                    &hitbox,
+                                    window,
+                                ))
                                 .ok()
                                 .and_then(|position| tooltip_builder(position, window, cx))
                                 .map(|view| (view, tooltip_is_hoverable))
@@ -1350,14 +1373,20 @@ impl Element for InteractiveText {
 
                     // Use bounds instead of testing hitbox since this is called during prepaint.
                     let check_is_hovered_during_prepaint = Rc::new({
-                        let source_bounds = hitbox.bounds;
+                        let hitbox = hitbox.clone();
                         let text_layout = text_layout.clone();
                         let pending_mouse_down = interactive_state.mouse_down_index.clone();
                         move |window: &Window| {
                             text_layout
-                                .index_for_position(window.mouse_position())
+                                .index_for_position(as_recorded(
+                                    window.mouse_position(),
+                                    &hitbox,
+                                    window,
+                                ))
                                 .is_ok()
-                                && source_bounds.contains(&window.mouse_position())
+                                && window
+                                    .hitbox_bounds(&hitbox)
+                                    .contains(&window.mouse_position())
                                 && pending_mouse_down.get().is_none()
                         }
                     });
@@ -1368,7 +1397,11 @@ impl Element for InteractiveText {
                         let pending_mouse_down = interactive_state.mouse_down_index.clone();
                         move |window: &Window| {
                             text_layout
-                                .index_for_position(window.mouse_position())
+                                .index_for_position(as_recorded(
+                                    window.mouse_position(),
+                                    &hitbox,
+                                    window,
+                                ))
                                 .is_ok()
                                 && hitbox.is_hovered(window)
                                 && pending_mouse_down.get().is_none()
@@ -1394,6 +1427,12 @@ impl Element for InteractiveText {
             },
         );
     }
+}
+
+/// `position` as it falls in the frame `hitbox` was inserted in, which is where the text layout
+/// last measured its lines. The two differ once a cached view replays the text moved.
+fn as_recorded(position: Point<Pixels>, hitbox: &Hitbox, window: &Window) -> Point<Pixels> {
+    position - (window.hitbox_bounds(hitbox).origin - hitbox.origin)
 }
 
 #[cfg(test)]

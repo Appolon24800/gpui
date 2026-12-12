@@ -11,7 +11,7 @@ use crate::{
     Pixels, Point, PointRefinement, Rgba, SharedString, Size, SizeRefinement, Styled, TextRun,
     Window, black, phi, point, px, quad, rems, size,
 };
-use collections::HashSet;
+use gpui_util::collections::FxHashSet;
 use refineable::Refineable;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -530,9 +530,6 @@ pub struct LayerFilter {
     /// Clip the layer to the element's bounds and its rounded corners. An element without
     /// rounded corners paints as it would without the layer.
     pub clip_corners: bool,
-    /// Show this much of the composited layer, from 0 to 1, as one image rather than primitive
-    /// by primitive. Only the wgpu renderer applies it yet.
-    pub opacity: Option<f32>,
 }
 
 impl LayerFilter {
@@ -548,7 +545,6 @@ impl LayerFilter {
             && self
                 .translate
                 .is_none_or(|translate| translate == Point::default())
-            && self.opacity.is_none_or(|opacity| opacity >= 1.0)
     }
 }
 
@@ -801,7 +797,13 @@ impl Style {
                         point(min.x, bounds.origin.y),
                         point(max.x, bounds.bottom_right().y),
                     ),
-                    // x hidden, y visible
+                    // x hidden, y visible: only the width clips, as truncated text needs, so
+                    // glyphs reaching past a tight line height still draw whole
+                    (false, true) if self.overflow.x == Overflow::Hidden => Bounds::from_corners(
+                        point(min.x, Pixels::MIN / 2.),
+                        point(max.x, Pixels::MAX / 2.),
+                    ),
+                    // x scrolls, y visible
                     (false, true) => Bounds::from_corners(
                         point(bounds.origin.x, min.y),
                         point(bounds.bottom_right().x, max.y),
@@ -1197,7 +1199,7 @@ pub fn combine_highlights(
     endpoints.sort_unstable_by_key(|(position, _, _)| *position);
     let mut endpoints = endpoints.into_iter().peekable();
 
-    let mut active_styles = HashSet::default();
+    let mut active_styles = FxHashSet::default();
     let mut ix = 0;
     iter::from_fn(move || {
         while let Some((endpoint_ix, highlight_id, is_start)) = endpoints.peek() {

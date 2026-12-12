@@ -8,8 +8,15 @@
 //!
 //! All hooks run on the thread that drives frames. Phase times nest as follows: `tick` covers the
 //! whole frame request, `draw` covers render, prepaint, layout, paint and finish, and `present`
-//! covers acquire, encode and queue_present. `layout` is taffy's `compute_layout`, which runs
-//! inside prepaint, so the recorded prepaint excludes it.
+//! covers acquire, encode, queue_present and the renderer's wait for a present before it takes
+//! the next swapchain image. `layout` is taffy's `compute_layout`, which runs inside prepaint, so
+//! the recorded prepaint excludes it.
+//!
+//! A renderer that presents on a thread of its own, as gpui_wgpu does on a software adapter,
+//! spends no time in queue_present. It records how long the frame driving thread waited for the
+//! previous present as present_wait, and how long that present took on its thread as
+//! thread_present, both in the tick that waited for it. Work done between ticks lands in the next
+//! tick's line.
 
 use std::{
     fmt::Write as _,
@@ -50,17 +57,23 @@ pub enum Phase {
     Encode,
     /// `Queue::present`, which hands the image to the compositor.
     QueuePresent,
-    /// `Queue::submit`, inside [`Phase::Encode`], where wgpu finishes and frees command buffers.
-    Submit,
+    /// Waiting for a present running on another thread to finish, before the next frame can take
+    /// a swapchain image or the surface can change.
+    PresentWait,
+    /// `Queue::present` run on another thread, recorded into the tick that waited for it.
+    ThreadPresent,
+    /// The part of `PresentWait` spent inside `Present`, which `present_other` leaves out. A
+    /// platform also waits outside it, so the two differ. It has no column of its own.
+    PresentWaitInPresent,
 }
 
-const PHASES: usize = 12;
+const PHASES: usize = 14;
 
-/// Column names of an `F` line, in order.
+/// Column names of an `F` line, in order. New columns go at the end, so readers that pick columns
+/// by position keep working.
 const COLUMNS: &str = "t_ms src drew presented tick_us callbacks_us render_us layout_us \
                        prepaint_us paint_us finish_us acquire_us encode_us queue_present_us \
-                       present_other_us gap_us \
-                       submit_us passes damage_pct";
+                       present_other_us gap_us present_wait_us thread_present_us";
 
 static RECORDER: LazyLock<Option<Mutex<Recorder>>> = LazyLock::new(|| {
     let path = std::env::var_os(ENV_VAR)?;
@@ -109,10 +122,6 @@ struct Frame {
     drew: bool,
     presented: bool,
     gap: Option<Duration>,
-    /// Render passes the renderer began.
-    passes: u32,
-    /// The share of the frame the renderer drew again, in percent, or 100 for a frame drawn whole.
-    damage: Option<f32>,
 }
 
 /// Counters for the one-second summary line.
@@ -206,6 +215,15 @@ pub fn record(phase: Phase, since: Option<Instant>) {
     }
 }
 
+/// Adds `elapsed`, measured elsewhere, to `phase` of the current frame.
+#[inline]
+pub fn add(phase: Phase, elapsed: Duration) {
+    if let Some(recorder) = recorder() {
+        let mut recorder = recorder.lock().unwrap_or_else(|e| e.into_inner());
+        recorder.frame.phases[phase as usize] += elapsed;
+    }
+}
+
 /// Marks that the current tick drew a new frame.
 #[inline]
 pub fn mark_drawn() {
@@ -215,41 +233,6 @@ pub fn mark_drawn() {
             .unwrap_or_else(|e| e.into_inner())
             .frame
             .drew = true;
-    }
-}
-
-/// Writes a `G` line with how long the GPU took over a frame the renderer submitted earlier, as
-/// the renderer's timestamp queries measured it once they came back.
-pub fn record_gpu(elapsed: Duration) {
-    if let Some(recorder) = recorder() {
-        let mut recorder = recorder.lock().unwrap_or_else(|e| e.into_inner());
-        let now = (Instant::now() - recorder.epoch).as_millis();
-        let _ = writeln!(recorder.out, "G {now} {}", elapsed.as_micros());
-    }
-}
-
-/// Counts one render pass begun by the renderer during the current tick.
-#[inline]
-pub fn count_pass() {
-    if let Some(recorder) = recorder() {
-        recorder
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .frame
-            .passes += 1;
-    }
-}
-
-/// Records the share of the frame, from 0 to 1, the renderer drew again rather than kept from the
-/// frame before.
-#[inline]
-pub fn record_damage(share: f32) {
-    if let Some(recorder) = recorder() {
-        recorder
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .frame
-            .damage = Some(share);
     }
 }
 
@@ -279,12 +262,16 @@ impl Recorder {
         let prepaint = us(Phase::Prepaint).saturating_sub(layout);
         let finish = us(Phase::Draw)
             .saturating_sub(us(Phase::Render) + us(Phase::Prepaint) + us(Phase::Paint));
-        let present_other = us(Phase::Present)
-            .saturating_sub(us(Phase::Acquire) + us(Phase::Encode) + us(Phase::QueuePresent));
+        let present_other = us(Phase::Present).saturating_sub(
+            us(Phase::Acquire)
+                + us(Phase::Encode)
+                + us(Phase::QueuePresent)
+                + us(Phase::PresentWaitInPresent),
+        );
         let gap = frame.gap.map_or(0, |gap| gap.as_micros() as u64);
         let _ = writeln!(
             self.out,
-            "F {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {:.1}",
+            "F {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
             (now - self.epoch).as_millis(),
             match frame.native {
                 true => "n",
@@ -304,9 +291,8 @@ impl Recorder {
             us(Phase::QueuePresent),
             present_other,
             gap,
-            us(Phase::Submit),
-            frame.passes,
-            frame.damage.map_or(100., |share| share * 100.),
+            us(Phase::PresentWait),
+            us(Phase::ThreadPresent),
         );
 
         let second = &mut self.second;
@@ -344,7 +330,8 @@ impl Recorder {
             "S {:.1} ticks {} native {} drawn {} presented {} fps {:.1} \
              tick_ms p50 {:.2} p95 {:.2} p99 {:.2} max {:.2} gap_ms p50 {:.2} p95 {:.2} max {:.2} \
              per_drawn_ms tick {:.2} cb {:.2} render {:.2} layout {:.2} prepaint {:.2} paint {:.2} \
-             present {:.2} acquire {:.2} encode {:.2} queue_present {:.2}",
+             present {:.2} acquire {:.2} encode {:.2} queue_present {:.2} present_wait {:.2} \
+             thread_present {:.2}",
             (now - self.epoch).as_secs_f64(),
             second.ticks,
             second.native,
@@ -368,6 +355,8 @@ impl Recorder {
             mean(Phase::Acquire),
             mean(Phase::Encode),
             mean(Phase::QueuePresent),
+            mean(Phase::PresentWait),
+            mean(Phase::ThreadPresent),
         );
         let _ = writeln!(self.out, "{line}");
         let _ = self.out.flush();

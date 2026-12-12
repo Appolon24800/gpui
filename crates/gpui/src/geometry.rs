@@ -1746,6 +1746,26 @@ impl Bounds<Pixels> {
     }
 }
 
+impl Bounds<ScaledPixels> {
+    /// The whole device pixels these bounds cross, so a fractional edge keeps the pixel it
+    /// partly covers. Empty bounds stay as they are.
+    pub fn covered_pixels(self) -> Self {
+        if self.size.width.0 <= 0. || self.size.height.0 <= 0. {
+            return self;
+        }
+        Bounds::from_corners(
+            point(
+                ScaledPixels(self.origin.x.0.floor()),
+                ScaledPixels(self.origin.y.0.floor()),
+            ),
+            point(
+                ScaledPixels(self.bottom_right().x.0.ceil()),
+                ScaledPixels(self.bottom_right().y.0.ceil()),
+            ),
+        )
+    }
+}
+
 impl Bounds<DevicePixels> {
     /// Convert the bounds from physical pixels to logical pixels
     pub fn to_pixels(self, scale_factor: f32) -> Bounds<Pixels> {
@@ -3215,6 +3235,8 @@ impl PartialOrd for ScaledPixels {
     }
 }
 
+// `BoundsTree` encodes this ordering as integers in `total_order_bits`, so
+// changing it must change that too.
 impl Ord for ScaledPixels {
     fn cmp(&self, other: &Self) -> cmp::Ordering {
         self.0.total_cmp(&other.0)
