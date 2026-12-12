@@ -7459,6 +7459,16 @@ impl Window {
                 self.mouse_position = scroll_wheel.position;
                 cx.propagate_event = true;
                 self.dispatch_mouse_event(&scroll_wheel, cx);
+                // The recognizer supplies the original hit point for each step,
+                // including momentum. It must not light rows scrolling past it.
+                if matches!(
+                    scroll_wheel.touch_phase,
+                    crate::TouchPhase::Ended | crate::TouchPhase::Cancelled
+                ) {
+                    self.lift_pointer(cx);
+                } else {
+                    self.clear_touch_pointer();
+                }
             }
             RecognizedTouchGesture::Tap { down, up } => {
                 self.mouse_position = up.position;
@@ -7477,6 +7487,11 @@ impl Window {
                 if started {
                     self.touch_gestures
                         .resolve_touch_drag(self.default_prevented);
+                } else if matches!(
+                    touch_drag.phase,
+                    crate::TouchPhase::Ended | crate::TouchPhase::Cancelled
+                ) {
+                    self.lift_pointer(cx);
                 }
             }
             RecognizedTouchGesture::LongPress(long_press) => {
@@ -7508,11 +7523,18 @@ impl Window {
         }
     }
 
+    /// Clear the synthetic pointer between scroll steps without dispatching
+    /// a mouse move to every control on each frame.
+    fn clear_touch_pointer(&mut self) {
+        self.mouse_position = point(px(-1e6), px(-1e6));
+        self.mouse_hit_test = HitTest::default();
+    }
+
     /// Moves the pointer off the window once a finger lifts, since a lifted finger hovers
     /// nothing. Left where the touch ended, it would keep whatever now sits there lit, such as
     /// the first item of a menu the touch opened.
     fn lift_pointer(&mut self, cx: &mut App) {
-        self.mouse_position = point(px(-1e6), px(-1e6));
+        self.clear_touch_pointer();
         cx.propagate_event = true;
         self.dispatch_mouse_event(
             &MouseMoveEvent {
@@ -11238,6 +11260,24 @@ mod tests {
     }
 
     #[gpui::test]
+    fn touch_scroll_does_not_hover_the_row_under_the_finger(cx: &mut TestAppContext) {
+        for end in [TouchPhase::Ended, TouchPhase::Cancelled] {
+            let window = cx.add_window(|_, _| EmptyView);
+            let finger = TouchId(1);
+            dispatch_touch(window, cx, finger, TouchPhase::Started, 10.);
+            for phase in [TouchPhase::Moved, end] {
+                dispatch_touch(window, cx, finger, phase, 60.);
+                window
+                    .update(cx, |_, window, _| {
+                        assert!(window.mouse_position().x < px(0.));
+                        assert!(window.mouse_hit_test.ids.is_empty());
+                    })
+                    .unwrap();
+            }
+        }
+    }
+
+    #[gpui::test]
     fn claimed_touch_drag_receives_movement_and_release(cx: &mut TestAppContext) {
         let events = Rc::new(RefCell::new(Vec::new()));
         let window = cx.add_window({
@@ -11249,6 +11289,11 @@ mod tests {
         dispatch_touch(window, cx, touch, TouchPhase::Started, 10.);
         dispatch_touch(window, cx, touch, TouchPhase::Moved, 30.);
         dispatch_touch(window, cx, touch, TouchPhase::Ended, 40.);
+        window
+            .update(cx, |_, window, _| {
+                assert!(window.mouse_position().x < px(0.));
+            })
+            .unwrap();
 
         assert_eq!(
             events.borrow().as_slice(),
