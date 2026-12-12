@@ -4831,6 +4831,52 @@ mod tests {
     }
 
     #[gpui::test]
+    fn scrolling_a_target_under_a_finger_does_not_hover_it(cx: &mut TestAppContext) {
+        let transitions = Rc::new(RefCell::new(Vec::new()));
+        let window = cx.add_window({
+            let hover_transitions = transitions.clone();
+            move |_, _| HoverListenerModeLayoutTestView {
+                target_left: px(40.),
+                hover_transitions,
+            }
+        });
+        let any_window = AnyWindowHandle::from(window);
+        let contact = point(px(10.), px(10.));
+        let moved = point(px(70.), px(10.));
+        let touch = |phase, position| {
+            TouchEvent {
+                id: TouchId(1),
+                phase,
+                position,
+                predicted_position: None,
+                force: None,
+            }
+            .to_platform_input()
+        };
+        cx.update_window(any_window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.dispatch_event(touch(TouchPhase::Started, contact), cx);
+            window.dispatch_event(touch(TouchPhase::Moved, moved), cx);
+            assert_eq!(window.mouse_position(), contact);
+        })
+        .unwrap();
+        window
+            .update(cx, |view, _, cx| {
+                view.target_left = px(0.);
+                cx.notify();
+            })
+            .unwrap();
+        cx.update_window(any_window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(transitions.borrow().is_empty());
+            window.dispatch_event(touch(TouchPhase::Ended, moved), cx);
+            window.simulate_mouse_move(contact, cx);
+            assert_eq!(*transitions.borrow(), [true]);
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
     fn input_modality_independent_hover_listener_updates_after_key_press(cx: &mut TestAppContext) {
         let hover_transitions = Rc::new(RefCell::new(Vec::new()));
         let window = cx.add_window({

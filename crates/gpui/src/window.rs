@@ -4468,6 +4468,12 @@ impl Window {
         }
 
         self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
+        // The finger's original contact routes scroll events, including momentum.
+        // Rows moving through that point have no mouse hovering over them.
+        // Event dispatch performs its own hit test for taps and drags.
+        if self.last_input_was_touch() && self.touch_gestures.is_scrolling() {
+            self.mouse_hit_test.hover_hitbox_count = 0;
+        }
 
         // Now actually paint the elements.
         #[cfg(feature = "profiler")]

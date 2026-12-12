@@ -1023,6 +1023,14 @@ impl TouchGestureRecognizer {
         };
     }
 
+    /// The scroll target stays at the original contact point until the pan or fling ends.
+    pub(crate) fn is_scrolling(&self) -> bool {
+        matches!(
+            self.state,
+            TouchGestureState::Panning { .. } | TouchGestureState::Caught(_)
+        ) || self.has_momentum()
+    }
+
     pub(crate) fn has_momentum(&self) -> bool {
         self.momentum.is_some()
     }
