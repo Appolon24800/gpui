@@ -7459,15 +7459,13 @@ impl Window {
                 self.mouse_position = scroll_wheel.position;
                 cx.propagate_event = true;
                 self.dispatch_mouse_event(&scroll_wheel, cx);
-                // The recognizer supplies the original hit point for each step,
-                // including momentum. It must not light rows scrolling past it.
+                // Keep the scroll target while the finger moves. Release it
+                // after the last step, including the end of a fling.
                 if matches!(
                     scroll_wheel.touch_phase,
                     crate::TouchPhase::Ended | crate::TouchPhase::Cancelled
                 ) {
                     self.lift_pointer(cx);
-                } else {
-                    self.clear_touch_pointer();
                 }
             }
             RecognizedTouchGesture::Tap { down, up } => {
@@ -7523,18 +7521,11 @@ impl Window {
         }
     }
 
-    /// Clear the synthetic pointer between scroll steps without dispatching
-    /// a mouse move to every control on each frame.
-    fn clear_touch_pointer(&mut self) {
-        self.mouse_position = point(px(-1e6), px(-1e6));
-        self.mouse_hit_test = HitTest::default();
-    }
-
     /// Moves the pointer off the window once a finger lifts, since a lifted finger hovers
     /// nothing. Left where the touch ended, it would keep whatever now sits there lit, such as
     /// the first item of a menu the touch opened.
     fn lift_pointer(&mut self, cx: &mut App) {
-        self.clear_touch_pointer();
+        self.mouse_position = point(px(-1e6), px(-1e6));
         cx.propagate_event = true;
         self.dispatch_mouse_event(
             &MouseMoveEvent {
@@ -11260,20 +11251,24 @@ mod tests {
     }
 
     #[gpui::test]
-    fn touch_scroll_does_not_hover_the_row_under_the_finger(cx: &mut TestAppContext) {
+    fn touch_scroll_releases_hover_when_the_gesture_finishes(cx: &mut TestAppContext) {
         for end in [TouchPhase::Ended, TouchPhase::Cancelled] {
             let window = cx.add_window(|_, _| EmptyView);
             let finger = TouchId(1);
             dispatch_touch(window, cx, finger, TouchPhase::Started, 10.);
-            for phase in [TouchPhase::Moved, end] {
-                dispatch_touch(window, cx, finger, phase, 60.);
-                window
-                    .update(cx, |_, window, _| {
-                        assert!(window.mouse_position().x < px(0.));
-                        assert!(window.mouse_hit_test.ids.is_empty());
-                    })
-                    .unwrap();
-            }
+            dispatch_touch(window, cx, finger, TouchPhase::Moved, 60.);
+            window
+                .update(cx, |_, window, _| {
+                    assert_eq!(window.mouse_position().x, px(10.));
+                })
+                .unwrap();
+            dispatch_touch(window, cx, finger, end, 60.);
+            window
+                .update(cx, |_, window, _| {
+                    assert!(window.mouse_position().x < px(0.));
+                    assert!(window.mouse_hit_test.ids.is_empty());
+                })
+                .unwrap();
         }
     }
 
