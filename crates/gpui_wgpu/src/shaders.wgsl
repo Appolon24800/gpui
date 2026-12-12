@@ -1796,6 +1796,7 @@ fn fs_backdrop_punch(input: BackdropVarying) -> @location(0) vec4<f32> {
 // is there instead of stretching the border row across the kernel, which made every row that
 // scrolled out under the edge flash through the blur on its way.
 struct Blur {
+    // Gaussian axis, or the destination origin for an upsample.
     direction: vec2<f32>,
     radius: f32,
     level: u32,
@@ -2111,7 +2112,7 @@ fn fs_pyramid_down(input: BlurVarying) -> @location(0) vec4<f32> {
 // tent alone leaves at every texel of the level below and keeps its grid from showing.
 @fragment
 fn fs_pyramid_up(input: BlurVarying) -> @location(0) vec4<f32> {
-    return pyramid_taps(input.position.xy * 0.5, vec2<f32>(0.5), input.extent);
+    return pyramid_taps((input.position.xy + input.direction_limit.xy) * 0.5, vec2<f32>(0.5), input.extent);
 }
 
 // Clears the damaged part of the kept frame, scissored to it, before the damage is drawn again.
@@ -2147,6 +2148,7 @@ struct Mask {
     corner_smoothing: f32,
     // How much of the layer shows, applied to it as a whole.
     opacity: f32,
+    texture_origin: vec2<f32>,
 }
 
 // Where a destination pixel of a layer reads its source, undoing the layer's transform.
@@ -2194,7 +2196,7 @@ struct MaskVarying {
     @location(6) @interpolate(flat) corners: vec4<f32>,
     // The first and last texel centre of the source.
     @location(7) @interpolate(flat) texels: vec4<f32>,
-    @location(8) @interpolate(flat) frame_inverse: vec2<f32>,
+    @location(8) @interpolate(flat) texture_origin: vec2<f32>,
     // 1 when the layer is scaled or translated on its way back and 0 when it is not, and its
     // scale either way.
     @location(9) @interpolate(flat) transform: vec2<f32>,
@@ -2227,7 +2229,7 @@ fn vs_mask(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
     out.corners = vec4<f32>(mask.corners.top_left, mask.corners.top_right, mask.corners.bottom_right,
         mask.corners.bottom_left);
     out.texels = mask_texels(mask);
-    out.frame_inverse = 1.0 / frame;
+    out.texture_origin = mask.texture_origin;
     out.transform = vec2<f32>(
         select(0.0, 1.0, mask.scale != 1.0 || any(mask.translation != vec2<f32>(0.0))), mask.scale);
     out.tail = vec3<f32>(mask.corner_smoothing, mask.opacity, mask.pad);
@@ -2306,8 +2308,9 @@ fn composite_reach(input: MaskVarying, source_point: vec2<f32>) -> f32 {
     return coverage * fade;
 }
 
-fn composite_sample(texel: vec2<f32>, frame_inverse: vec2<f32>) -> vec4<f32> {
-    return textureSampleLevel(t_sprite, s_sprite, texel * frame_inverse, 0.0);
+fn composite_sample(texel: vec2<f32>, origin: vec2<f32>) -> vec4<f32> {
+    let inverse = 1.0 / vec2<f32>(textureDimensions(t_sprite));
+    return textureSampleLevel(t_sprite, s_sprite, (texel - origin) * inverse, 0.0);
 }
 
 // A layer on the frame's pixel grid that neither fades nor rounds: each pixel copies its texel.
@@ -2317,7 +2320,7 @@ fn fs_mask_copy(input: MaskVarying) -> @location(0) vec4<f32> {
     if (any(source_point < input.source.xy) || any(source_point >= input.source.zw)) {
         return vec4<f32>(0.0);
     }
-    return composite_sample(source_point, input.frame_inverse) * input.tail.y;
+    return composite_sample(source_point, input.texture_origin) * input.tail.y;
 }
 
 // A layer that neither fades nor rounds, composited through its scale or its translation.
@@ -2329,7 +2332,7 @@ fn fs_mask_moved(input: MaskVarying) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
     let texel = clamp(source_point, input.texels.xy, input.texels.zw);
-    return composite_sample(texel, input.frame_inverse) * coverage * input.tail.y;
+    return composite_sample(texel, input.texture_origin) * coverage * input.tail.y;
 }
 
 @fragment
@@ -2340,7 +2343,7 @@ fn fs_mask(input: MaskVarying) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
     let texel = clamp(source_point, input.texels.xy, input.texels.zw);
-    return composite_sample(texel, input.frame_inverse) * coverage * input.tail.y;
+    return composite_sample(texel, input.texture_origin) * coverage * input.tail.y;
 }
 
 

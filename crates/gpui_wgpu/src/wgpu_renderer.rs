@@ -304,11 +304,14 @@ struct MaskParams {
     corner_smoothing: f32,
     /// How much of the layer shows, applied to it as a whole.
     opacity: f32,
+    /// Frame coordinates of the first pixel in a cropped blur.
+    texture_origin: [f32; 2],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct BlurParams {
+    /// Gaussian axis, or the destination origin for an upsample.
     direction: [f32; 2],
     radius: f32,
     /// How many times the texture the pass reads is halved, which tells it how much of that
@@ -417,7 +420,7 @@ fn register_gpu_wake(device: &wgpu::Device, queue: &wgpu::Queue) {
     })));
 }
 
-/// How many full-size blurred layers the cache keeps between frames.
+/// How many filtered layers the cache keeps between frames.
 const BLURRED_LAYERS_KEPT: usize = 8;
 
 /// How many frames the GPU timer can have in flight at once.
@@ -536,8 +539,9 @@ impl GpuTimer {
 struct BlurredLayer {
     /// A hash of what the layer drew, its blur and where it was clipped.
     key: u64,
-    /// The finished blur at the frame's size.
+    /// The finished image, cropped to the area sampled by the composite when possible.
     image: Scratch,
+    origin: [f32; 2],
     /// The last frame that drew or composited it.
     frame: u64,
     /// When that frame was drawn.
@@ -1975,7 +1979,7 @@ impl WgpuRendererCore {
             BlurPasses::Pyramid(pyramid) => self.pyramid_blur(
                 encoder,
                 source,
-                spare.then_some(source),
+                spare.then_some((source, [0., 0.])),
                 pyramid,
                 clip,
                 instance_offset,
@@ -2065,7 +2069,7 @@ impl WgpuRendererCore {
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         source: &wgpu::TextureView,
-        destination: Option<&wgpu::TextureView>,
+        destination: Option<(&wgpu::TextureView, [f32; 2])>,
         pyramid: Pyramid,
         clip: Option<Bounds<ScaledPixels>>,
         instance_offset: &mut u64,
@@ -2083,14 +2087,20 @@ impl WgpuRendererCore {
                 }],
             )
         };
+        // Only the last upsample writes a cropped image. All earlier levels stay
+        // on the frame grid, including the pixels outside the clip the kernel reads.
+        let origin = destination.map_or([0., 0.], |(_, origin)| origin);
         let reads = (0..=deepest)
-            .map(|level| params("pyramid_bind_group", level, [0., 0.], 0.))
+            .map(|level| {
+                let offset = if level == 1 { origin } else { [0., 0.] };
+                params("pyramid_bind_group", level, offset, 0.)
+            })
             .collect::<Result<Vec<_>>>()?;
         let across = params("pyramid_across", deepest, [1., 0.], pyramid.sigma)?;
         let along = params("pyramid_along", deepest, [0., 1.], pyramid.sigma)?;
         let levels: Vec<wgpu::TextureView> = (0..=deepest)
             .map(|level| match (level, destination) {
-                (0, Some(destination)) => destination.clone(),
+                (0, Some((destination, _))) => destination.clone(),
                 _ => self.filter_view(FilterTarget::Level(level)),
             })
             .collect();
@@ -2148,7 +2158,10 @@ impl WgpuRendererCore {
                 &levels[level + 1],
                 &levels[level],
                 &reads[level + 1],
-                within(level, pyramid.up_margin(level)),
+                within(level, pyramid.up_margin(level)).map(|[x, y, w, h]| match level {
+                    0 => [x - origin[0] as u32, y - origin[1] as u32, w, h],
+                    _ => [x, y, w, h],
+                }),
             );
         }
         Ok(levels[0].clone())
@@ -2309,7 +2322,7 @@ impl WgpuRendererCore {
             Kept::Fill(_) if scene.effects[index].filter.blurs() => {
                 self.filter_view(FilterTarget::Layer(0))
             }
-            Kept::Fill(key) => self.claim_blurred_layer(key),
+            Kept::Fill(key) => self.claim_blurred_layer(key, self.frame_size, [0., 0.]),
             _ => self.prerender_target(slot),
         };
         // The parent consumes all of its children's scratch textures in this pass.
@@ -2423,6 +2436,7 @@ impl WgpuRendererCore {
             }
             BlurPasses::Pyramid(_) => Composite::of(layer),
         };
+        mask.texture_origin = self.blurred_layers[at].origin;
         let params =
             self.write_instance_binding("kept_layer_bind_group", instance_offset, &[mask])?;
         let reduced = self.blurred_layers[at].image.view.clone();
@@ -2529,6 +2543,21 @@ impl WgpuRendererCore {
         Ok(())
     }
 
+    /// Keep just the texels written by the last upsample. Transformed
+    /// layers keep the frame grid for bilinear sampling.
+    fn cached_region(
+        &self,
+        bounds: Bounds<ScaledPixels>,
+        pyramid: Pyramid,
+    ) -> ((u32, u32), [f32; 2]) {
+        let [x, y, width, height] =
+            self.scissor(bounds.dilate(ScaledPixels(pyramid.up_margin(0))), 1);
+        if width == 0 || height == 0 {
+            return (self.frame_size, [0., 0.]);
+        }
+        ((width, height), [x as f32, y as f32])
+    }
+
     /// What the cache makes of each filtered layer this frame. A kept layer this frame draws
     /// again is marked used first, before anything is claimed, so no claim can take it. Only as
     /// many layers are filled as there is room left for: one past that would cost a texture made
@@ -2574,28 +2603,37 @@ impl WgpuRendererCore {
         kept
     }
 
-    /// Finds an unused texture for this layer's blur or allocates one.
-    fn claim_blurred_layer(&mut self, key: u64) -> wgpu::TextureView {
+    /// Reuse the smallest idle texture that fits. The frame can still refer to
+    /// any cache entry by index, so only append new entries until submission.
+    fn claim_blurred_layer(
+        &mut self,
+        key: u64,
+        size: (u32, u32),
+        origin: [f32; 2],
+    ) -> wgpu::TextureView {
         let frame = self.frame_count;
-        // The texture this key had before goes first, so a layer drawn every frame keeps its
-        // own and leaves the ones kept for other layers alone.
-        let free = |kept: &BlurredLayer| kept.frame != frame;
-        let at = self
+        let free = self
             .blurred_layers
-            .iter()
-            .position(|kept| free(kept) && kept.key == key)
-            .or_else(|| self.blurred_layers.iter().position(free));
-        if let Some(kept) = at.map(|at| &mut self.blurred_layers[at]) {
+            .iter_mut()
+            .filter(|layer| layer.frame != frame)
+            .filter(|layer| {
+                layer.image.texture.width() >= size.0 && layer.image.texture.height() >= size.1
+            })
+            .min_by_key(|layer| {
+                u64::from(layer.image.texture.width()) * u64::from(layer.image.texture.height())
+            });
+        if let Some(kept) = free {
             kept.key = key;
             kept.frame = frame;
             kept.used = self.frame_time;
+            kept.origin = origin;
             return kept.image.view.clone();
         }
         let image = Scratch::new(
             &self.resources().device,
             "blurred_layer",
             self.target_format,
-            self.frame_size,
+            size,
             1,
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             self.frame_time,
@@ -2604,6 +2642,7 @@ impl WgpuRendererCore {
         self.blurred_layers.push(BlurredLayer {
             key,
             image,
+            origin,
             frame,
             used: self.frame_time,
         });
@@ -4004,7 +4043,7 @@ impl WgpuRendererCore {
                 mask.pad = sigma;
                 // A narrow blur the cache keeps is kept halfway, blurred across, and every frame
                 // that composites it finishes it on the way, as this one does.
-                let into = keep.map(|key| self.claim_blurred_layer(key));
+                let into = keep.map(|key| self.claim_blurred_layer(key, self.frame_size, [0., 0.]));
                 let across = self.gaussian_across(
                     encoder,
                     &source,
@@ -4019,14 +4058,19 @@ impl WgpuRendererCore {
             // composite while the layer stays the same.
             (None, true) if let Some(key) = keep => {
                 let pyramid = Pyramid::for_sigma(layer.filter.blur);
-                let into = self.claim_blurred_layer(key);
-                let bounds = Some(layer.blur_bounds(clip));
+                let bounds = layer.blur_bounds(clip);
+                let (size, origin) = match layer.filter.transforms() {
+                    true => (self.frame_size, [0., 0.]),
+                    false => self.cached_region(bounds, pyramid),
+                };
+                mask.texture_origin = origin;
+                let into = self.claim_blurred_layer(key, size, origin);
                 let blurred = self.pyramid_blur(
                     encoder,
                     &source,
-                    Some(&into),
+                    Some((&into, mask.texture_origin)),
                     pyramid,
-                    bounds,
+                    Some(bounds),
                     instance_offset,
                 )?;
                 (blurred, Composite::of(layer))
@@ -5422,6 +5466,8 @@ fn layer_key(scene: &Scene, index: usize, frame_size: (u32, u32)) -> Option<u64>
     let mut hasher = collections::FxHasher::default();
     frame_size.hash(&mut hasher);
     layer.filter.blur.to_bits().hash(&mut hasher);
+    // A transformed blur must sample the full-size image.
+    layer.filter.transforms().hash(&mut hasher);
     let bounds = layer.blur_bounds(layer.destination_clip());
     for edge in [
         bounds.origin.x.0,
@@ -5527,6 +5573,7 @@ fn mask_params(layer: LayerEffect, destination_span: Bounds<ScaledPixels>) -> Ma
         ],
         corner_smoothing: layer.filter.corner_smoothing,
         opacity: layer.filter.opacity,
+        texture_origin: [0., 0.],
     }
 }
 
@@ -5956,7 +6003,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<MonochromeSprite>(), 28 * 4);
         assert_eq!(std::mem::size_of::<SubpixelSprite>(), 28 * 4);
         assert_eq!(std::mem::size_of::<PolychromeSprite>(), 24 * 4);
-        assert_eq!(std::mem::size_of::<MaskParams>(), 28 * 4);
+        assert_eq!(std::mem::size_of::<MaskParams>(), 30 * 4);
         assert_eq!(std::mem::align_of::<MaskParams>(), 8);
         assert_eq!(std::mem::offset_of!(MaskParams, source_bounds), 0);
         assert_eq!(std::mem::offset_of!(MaskParams, fade_bounds), 16);
