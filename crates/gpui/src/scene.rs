@@ -91,7 +91,6 @@ pub(crate) struct SceneMarker {
     monochrome_sprites: usize,
     subpixel_sprites: usize,
     polychrome_sprites: usize,
-    animations: usize,
 }
 
 /// A paint layer, whose primitives get one order between them once the outermost open layer
@@ -803,7 +802,6 @@ impl Scene {
             monochrome_sprites: self.monochrome_sprites.len(),
             subpixel_sprites: self.subpixel_sprites.len(),
             polychrome_sprites: self.polychrome_sprites.len(),
-            animations: self.animations.len(),
         }
     }
 
@@ -812,45 +810,77 @@ impl Scene {
         &self.paint_operations[marker.operations..]
     }
 
-    /// Fades everything painted since the scene was at `marker`: the alpha of every colour
-    /// outside a filter is scaled by `fade` and the opacity of every filter by it, as what a
-    /// filter holds is painted without the opacity around it. A cached view paints unfaded and
-    /// is faded this way, so that what it painted can be painted again under any opacity.
+    /// Match a direct paint under inherited opacity. The outermost filter
+    /// applies the fade at composite time, so its contents keep their colours.
     pub(crate) fn fade_since(&mut self, marker: SceneMarker, fade: f32) {
         let fade = fade.clamp(0., 1.);
-        for shadow in &mut self.shadows[marker.shadows..] {
+        // A filter reserves a range of orders that no other layer shares.
+        // Only consider filters opened inside this view, even when it is nested.
+        let mut filtered = SmallVec::<[Range<DrawOrder>; 8]>::new();
+        for effect in &mut self.effects[marker.effects..] {
+            if effect.parent.is_none_or(|parent| parent < marker.effects) {
+                effect.filter.opacity *= fade;
+                filtered.push(effect.start..effect.end);
+            }
+        }
+        let outside = |order| {
+            let at = filtered.partition_point(|range| range.end <= order);
+            filtered.get(at).is_none_or(|range| order < range.start)
+        };
+        for shadow in self.shadows[marker.shadows..]
+            .iter_mut()
+            .filter(|item| outside(item.order))
+        {
             shadow.color = shadow.color.opacity(fade);
         }
-        for backdrop in &mut self.backdrops[marker.backdrops..] {
+        for backdrop in self.backdrops[marker.backdrops..]
+            .iter_mut()
+            .filter(|item| outside(item.order))
+        {
             backdrop.opacity *= fade;
         }
-        for quad in &mut self.quads[marker.quads..] {
+        for quad in self.quads[marker.quads..]
+            .iter_mut()
+            .filter(|item| outside(item.order))
+        {
             quad.background = quad.background.opacity(fade);
             quad.border_color = quad.border_color.opacity(fade);
         }
-        for shader in &mut self.shaders[marker.shaders..] {
+        for shader in self.shaders[marker.shaders..]
+            .iter_mut()
+            .filter(|item| outside(item.order))
+        {
             shader.opacity *= fade;
         }
-        for path in &mut self.paths[marker.paths..] {
+        for path in self.paths[marker.paths..]
+            .iter_mut()
+            .filter(|item| outside(item.order))
+        {
             path.paint.color = path.paint.color.opacity(fade);
         }
-        for underline in &mut self.underlines[marker.underlines..] {
+        for underline in self.underlines[marker.underlines..]
+            .iter_mut()
+            .filter(|item| outside(item.order))
+        {
             underline.color = underline.color.opacity(fade);
         }
-        for sprite in &mut self.monochrome_sprites[marker.monochrome_sprites..] {
+        for sprite in self.monochrome_sprites[marker.monochrome_sprites..]
+            .iter_mut()
+            .filter(|item| outside(item.order))
+        {
             sprite.color = sprite.color.opacity(fade);
         }
-        for sprite in &mut self.subpixel_sprites[marker.subpixel_sprites..] {
+        for sprite in self.subpixel_sprites[marker.subpixel_sprites..]
+            .iter_mut()
+            .filter(|item| outside(item.order))
+        {
             sprite.color = sprite.color.opacity(fade);
         }
-        for sprite in &mut self.polychrome_sprites[marker.polychrome_sprites..] {
+        for sprite in self.polychrome_sprites[marker.polychrome_sprites..]
+            .iter_mut()
+            .filter(|item| outside(item.order))
+        {
             sprite.opacity *= fade;
-        }
-        for animation in &mut self.animations[marker.animations..] {
-            animation.base_color = animation.base_color.opacity(fade);
-        }
-        for effect in &mut self.effects[marker.effects..] {
-            effect.filter.opacity *= fade;
         }
         let mut filters = 0usize;
         for operation in &mut self.paint_operations[marker.operations..] {
@@ -858,10 +888,18 @@ impl Scene {
                 PaintOperation::Primitive(primitive) => {
                     if filters == 0 {
                         *primitive = primitive.clone().faded(fade);
+                        if let Primitive::MonochromeSprite(sprite) = primitive
+                            && let Some(animation) =
+                                self.animations.get_mut(sprite.animation.0 as usize)
+                        {
+                            animation.base_color = sprite.color;
+                        }
                     }
                 }
                 PaintOperation::StartFilter(.., filter) => {
-                    filter.opacity *= fade;
+                    if filters == 0 {
+                        filter.opacity *= fade;
+                    }
                     filters += 1;
                 }
                 PaintOperation::EndFilter => filters = filters.saturating_sub(1),
@@ -873,8 +911,7 @@ impl Scene {
         }
     }
 
-    /// Paints `recorded`, what a view painted unfaded on an earlier frame, again with the alpha
-    /// of every colour outside a filter scaled by `fade` and the opacity of every filter by it.
+    /// Replays an unfaded view under the same opacity rules as [`Self::fade_since`].
     /// The orders are found again as a fresh paint finds them. `prev_scene` is the frame drawn
     /// last, which holds the animations of the sprites among the operations.
     pub(crate) fn replay_recorded(
@@ -903,7 +940,9 @@ impl Scene {
                 PaintOperation::EndLayer => self.pop_layer(),
                 PaintOperation::StartFilter(bounds, transform_origin, content_mask, filter) => {
                     let mut filter = *filter;
-                    filter.opacity *= fade;
+                    if filters == 0 {
+                        filter.opacity *= fade;
+                    }
                     self.push_filter(*bounds, *transform_origin, *content_mask, filter);
                     filters += 1;
                 }
@@ -1716,6 +1755,64 @@ mod layer_filter_tests {
             "over at {over}, layer ends at {}",
             layer.end
         );
+    }
+
+    #[test]
+    fn cached_fade_matches_direct_paint_through_nested_filters() {
+        let bounds = rect(0., 0., 100., 100.);
+        let draw = |scene: &mut Scene, opacity| {
+            let mut item = quad(bounds);
+            item.background = Hsla {
+                a: 1.,
+                ..Default::default()
+            }
+            .into();
+            let mut plain = item;
+            plain.background = plain.background.opacity(opacity);
+            scene.insert_primitive(plain);
+            scene.push_filter(
+                bounds,
+                bounds.center(),
+                bounds,
+                Filter {
+                    opacity: opacity * 0.75,
+                    ..Filter::default()
+                },
+            );
+            scene.insert_primitive(item);
+            scene.push_filter(
+                bounds,
+                bounds.center(),
+                bounds,
+                Filter {
+                    blur: 6.,
+                    opacity: 0.5,
+                    ..Filter::default()
+                },
+            );
+            scene.insert_primitive(item);
+            scene.pop_filter();
+            scene.pop_filter();
+            scene.insert_primitive(plain);
+        };
+        let mut direct = Scene::default();
+        draw(&mut direct, 0.5);
+        let mut painted = Scene::default();
+        let marker = painted.marker();
+        draw(&mut painted, 1.);
+        let recorded = painted.operations_since(marker).to_vec();
+        painted.fade_since(marker, 0.5);
+        let mut replayed = Scene::default();
+        replayed.replay_recorded(&recorded, &painted, 0.5);
+        let mut reused = Scene::default();
+        reused.replay(0..painted.len(), &painted);
+        for scene in [&painted, &replayed, &reused] {
+            assert_eq!(scene.effects, direct.effects);
+            assert_eq!(scene.quads.len(), direct.quads.len());
+            for (got, want) in scene.quads.iter().zip(&direct.quads) {
+                assert_eq!(got.background.solid.a, want.background.solid.a);
+            }
+        }
     }
 
     /// Asks the scene's bounds tree for the order of a quad at `bounds`.
