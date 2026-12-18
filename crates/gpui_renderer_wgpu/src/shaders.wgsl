@@ -1510,10 +1510,21 @@ struct PolychromeSprite {
 }
 
 
+// Inter-stage values cannot be structs.
+fn pack_corners(c: Corners) -> vec4<f32> {
+    return vec4<f32>(c.top_left, c.top_right, c.bottom_right, c.bottom_left);
+}
+
+fn unpack_corners(c: vec4<f32>) -> Corners {
+    return Corners(c.x, c.y, c.z, c.w);
+}
+
 struct PolySpriteVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) tile_position: vec2<f32>,
-    @location(1) @interpolate(flat) sprite_id: u32,
+    @location(1) @interpolate(flat) grayscale: u32,
+    @location(3) @interpolate(flat) bounds: vec4<f32>,
+    @location(4) @interpolate(flat) corners: vec4<f32>,
     @location(2) @interpolate(flat) opacity: f32,
 }
 
@@ -1526,8 +1537,9 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     let clipped = clip_to_mask(unit_vertex, sprite.bounds, sprite.content_mask);
     out.position = to_device_position_impl(clipped.position);
     out.tile_position = to_tile_position(clipped.unit_vertex, sprite.tile);
-    let simple = !has_rounded_corners(sprite.corner_radii) && sprite.grayscale == 0u;
-    out.sprite_id = instance_id | select(0u, SIMPLE_PRIMITIVE_FLAG, simple);
+    out.grayscale = sprite.grayscale;
+    out.bounds = vec4<f32>(sprite.bounds.origin, sprite.bounds.size);
+    out.corners = pack_corners(sprite.corner_radii);
     out.opacity = sprite.opacity;
     return out;
 }
@@ -1535,15 +1547,14 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
 @fragment
 fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
     var color = textureSample(t_sprite, s_sprite, input.tile_position);
-    if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
-        return blend_color(color, input.opacity);
-    }
-
-    let sprite = load_poly_sprite(input.sprite_id);
-    if (sprite.grayscale != 0u) {
+    if (input.grayscale != 0u) {
         color = vec4<f32>(vec3<f32>(dot(color.rgb, GRAYSCALE_FACTORS)), color.a);
     }
-    let distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii, 0.0);
+    let corners = unpack_corners(input.corners);
+    if (!has_rounded_corners(corners) && input.grayscale == 0u) {
+        return blend_color(color, input.opacity);
+    }
+    let distance = quad_sdf(input.position.xy, Bounds(input.bounds.xy, input.bounds.zw), corners, 0.0);
     return blend_color(color, input.opacity * saturate(0.5 - distance));
 }
 
@@ -1611,19 +1622,36 @@ struct Backdrop {
 
 struct BackdropVarying {
     @builtin(position) position: vec4<f32>,
-    @location(0) @interpolate(flat) backdrop_id: u32,
+    @location(0) @interpolate(flat) bounds: vec4<f32>,
+    @location(1) @interpolate(flat) corners: vec4<f32>,
+    @location(2) @interpolate(flat) tint: vec4<f32>,
+    @location(3) @interpolate(flat) style: vec4<f32>,
+    @location(4) @interpolate(flat) shrink: f32,
 }
 
 @vertex
 fn vs_backdrop(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> BackdropVarying {
+    return backdrop_vertex(vertex_id, instance_id);
+}
+
+fn backdrop_vertex(vertex_id: u32, instance_id: u32) -> BackdropVarying {
     let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
     let backdrop = load_backdrop(instance_id);
 
     var out = BackdropVarying();
     let clipped = clip_to_mask(unit_vertex, backdrop.bounds, backdrop.content_mask);
     out.position = to_device_position_impl(clipped.position);
-    out.backdrop_id = instance_id;
+    out.bounds = vec4<f32>(backdrop.bounds.origin, backdrop.bounds.size);
+    out.corners = pack_corners(backdrop.corner_radii);
+    out.tint = hsla_to_rgba(backdrop.tint);
+    out.style = vec4<f32>(backdrop.corner_smoothing, backdrop.opacity, backdrop.saturation, backdrop.tint_amount);
     return out;
+}
+
+fn backdrop_coverage(input: BackdropVarying) -> f32 {
+    let distance = quad_sdf(input.position.xy, Bounds(input.bounds.xy, input.bounds.zw),
+        unpack_corners(input.corners), input.style.x);
+    return saturate(0.5 - distance);
 }
 
 // A backdrop replaces what it covers with the blurred copy of it rather than laying that copy
@@ -1643,35 +1671,25 @@ fn vs_backdrop(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) i
 // so it applies to premultiplied colour as it stands, clamped to what the alpha can hold.
 @fragment
 fn fs_backdrop(input: BackdropVarying) -> @location(0) vec4<f32> {
-    let backdrop = load_backdrop(input.backdrop_id);
-    let position = input.position.xy;
-    let sampled = textureSample(t_sprite, s_sprite, position / globals.viewport_size);
-    return backdrop_shade(backdrop, position, sampled);
+    let sampled = textureSample(t_sprite, s_sprite, input.position.xy / globals.viewport_size);
+    return backdrop_shade(input, sampled);
 }
 
-// The blurred copy `sampled` at `position`, tinted, saturated and scaled by coverage and opacity
-// for the additive half of the mix.
-fn backdrop_shade(backdrop: Backdrop, position: vec2<f32>, sampled: vec4<f32>) -> vec4<f32> {
-    let distance = quad_sdf(position, backdrop.bounds, backdrop.corner_radii, backdrop.corner_smoothing);
-    let coverage = saturate(0.5 - distance);
+// The blurred copy, tinted, saturated and scaled by coverage and opacity for the additive pass.
+fn backdrop_shade(input: BackdropVarying, sampled: vec4<f32>) -> vec4<f32> {
     let luma = dot(sampled.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-    let vivid = clamp(mix(vec3<f32>(luma), sampled.rgb, backdrop.saturation), vec3<f32>(0.0), vec3<f32>(sampled.a));
-    let tint = hsla_to_rgba(backdrop.tint);
-    let tinted = mix(vec4<f32>(vivid, sampled.a), vec4<f32>(tint.rgb * tint.a, tint.a), backdrop.tint_amount);
+    let vivid = clamp(mix(vec3<f32>(luma), sampled.rgb, input.style.z), vec3<f32>(0.0), vec3<f32>(sampled.a));
+    let tint = input.tint;
+    let tinted = mix(vec4<f32>(vivid, sampled.a), vec4<f32>(tint.rgb * tint.a, tint.a), input.style.w);
 
-    return tinted * coverage * backdrop.opacity;
+    return tinted * backdrop_coverage(input) * input.style.y;
 }
 
 /// The hole the blurred copy lands in: alpha alone, blended so the destination keeps `1 - k`
 /// of itself, colour and alpha together.
 @fragment
 fn fs_backdrop_punch(input: BackdropVarying) -> @location(0) vec4<f32> {
-    let backdrop = load_backdrop(input.backdrop_id);
-    let position = input.position.xy;
-    let distance = quad_sdf(position, backdrop.bounds, backdrop.corner_radii, backdrop.corner_smoothing);
-    let coverage = saturate(0.5 - distance);
-
-    return vec4<f32>(0.0, 0.0, 0.0, coverage * backdrop.opacity);
+    return vec4<f32>(0.0, 0.0, 0.0, backdrop_coverage(input) * input.style.y);
 }
 
 // --- blur --- //
@@ -1697,6 +1715,9 @@ struct Blur {
 struct BlurVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
+    @location(1) @interpolate(flat) extent: vec4<f32>,
+    @location(2) @interpolate(flat) direction: vec2<f32>,
+    @location(3) @interpolate(flat) radius: f32,
 }
 
 @vertex
@@ -1706,6 +1727,10 @@ fn vs_blur(@builtin(vertex_index) vertex_id: u32) -> BlurVarying {
     var out = BlurVarying();
     out.position = vec4<f32>(unit_vertex.x * 2.0 - 1.0, 1.0 - unit_vertex.y * 2.0, 0.0, 1.0);
     out.uv = unit_vertex;
+    let blur = load_blur(0u);
+    out.extent = blur_extent(blur);
+    out.direction = blur.direction;
+    out.radius = blur.radius;
     return out;
 }
 
@@ -1748,8 +1773,7 @@ fn blur_along(at: f32, start: f32, end: f32) -> f32 {
 // target, so every pair lands between two texel centres along the axis.
 @fragment
 fn fs_gaussian(input: BlurVarying) -> @location(0) vec4<f32> {
-    let blur = load_blur(0u);
-    return gaussian_pass(input.uv, blur.direction, blur.radius, blur_extent(blur));
+    return gaussian_pass(input.uv, input.direction, input.radius, input.extent);
 }
 
 // One gaussian pass along `direction` at `uv`, with `radius` as its standard deviation. Every
@@ -1764,6 +1788,24 @@ fn gaussian_pass(uv: vec2<f32>, direction: vec2<f32>, radius: f32, extent: vec4<
     let sigma = max(radius, 0.0001);
     let reach = min(ceil(sigma * 3.0), 24.0);
     let spread = 2.0 * sigma * sigma;
+
+    // Interior pairs have the same weight on both sides. Preserve the accumulation order.
+    if (axis - reach >= start + 0.5 && axis + reach <= end - 0.5) {
+        var sum = textureSampleLevel(t_sprite, s_sprite, uv, 0.0);
+        var kept = 1.0;
+        for (var i = 1.0; i <= reach; i += 2.0) {
+            let j = i + 1.0;
+            let a = exp(-i * i / spread);
+            let b = select(0.0, exp(-j * j / spread), j <= reach);
+            let pair = a + b;
+            let delta = texel * ((i * a + j * b) / max(pair, 0.0001));
+            sum += pair * textureSampleLevel(t_sprite, s_sprite, uv - delta, 0.0);
+            sum += pair * textureSampleLevel(t_sprite, s_sprite, uv + delta, 0.0);
+            kept += pair;
+            kept += pair;
+        }
+        return sum / kept;
+    }
 
     let own = blur_along(axis, start, end);
     var total = own * textureSample(t_sprite, s_sprite, uv);
@@ -1791,6 +1833,15 @@ fn gaussian_pass(uv: vec2<f32>, direction: vec2<f32>, radius: f32, extent: vec4<
 // read, each weighed by how much of it falls within `extent`.
 fn pyramid_taps(centre: vec2<f32>, offset: vec2<f32>, extent: vec4<f32>) -> vec4<f32> {
     let size = vec2<f32>(textureDimensions(t_sprite));
+    // Away from the cut all four taps weigh one. Keep the same order as the edge loop.
+    if (all(centre - offset >= extent.xy + 0.5) && all(centre + offset <= extent.zw - 0.5)) {
+        let cross = vec2<f32>(offset.x, -offset.y);
+        let a = textureSampleLevel(t_sprite, s_sprite, (centre - offset) / size, 0.0);
+        let b = textureSampleLevel(t_sprite, s_sprite, (centre + cross) / size, 0.0);
+        let c = textureSampleLevel(t_sprite, s_sprite, (centre - cross) / size, 0.0);
+        let d = textureSampleLevel(t_sprite, s_sprite, (centre + offset) / size, 0.0);
+        return (a + b + c + d) * 0.25;
+    }
     var total = vec4<f32>(0.0);
     var weight = 0.0;
     for (var i = 0u; i < 4u; i++) {
@@ -1808,8 +1859,7 @@ fn pyramid_taps(centre: vec2<f32>, offset: vec2<f32>, extent: vec4<f32>) -> vec4
 // under it.
 @fragment
 fn fs_pyramid_down(input: BlurVarying) -> @location(0) vec4<f32> {
-    let blur = load_blur(0u);
-    return pyramid_taps(input.position.xy * 2.0, vec2<f32>(1.0), blur_extent(blur));
+    return pyramid_taps(input.position.xy * 2.0, vec2<f32>(1.0), input.extent);
 }
 
 // Doubles the level it reads, back towards full size. Four bilinear taps half a texel out on
@@ -1817,8 +1867,7 @@ fn fs_pyramid_down(input: BlurVarying) -> @location(0) vec4<f32> {
 // tent alone leaves at every texel of the level below and keeps its grid from showing.
 @fragment
 fn fs_pyramid_up(input: BlurVarying) -> @location(0) vec4<f32> {
-    let blur = load_blur(0u);
-    return pyramid_taps(input.position.xy * 0.5, vec2<f32>(0.5), blur_extent(blur));
+    return pyramid_taps(input.position.xy * 0.5, vec2<f32>(0.5), input.extent);
 }
 
 // A software rasteriser blurs a wide backdrop without a pyramid's passes back up: it runs the
@@ -1862,33 +1911,17 @@ fn sample_bspline(at: vec2<f32>) -> vec4<f32> {
         + far.x * far.y * textureSample(t_sprite, s_sprite, far_at);
 }
 
-struct SoftBackdropVarying {
-    @builtin(position) position: vec4<f32>,
-    @location(0) @interpolate(flat) backdrop_id: u32,
-    @location(1) @interpolate(flat) shrink: f32,
-}
-
-// `vs_backdrop`, along with how many times smaller than the frame the bound blur level is.
+// Only the coarse blur needs the shrink factor.
 @vertex
-fn vs_backdrop_soft(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> SoftBackdropVarying {
-    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
-    let backdrop = load_backdrop(instance_id);
-
-    var out = SoftBackdropVarying();
-    let clipped = clip_to_mask(unit_vertex, backdrop.bounds, backdrop.content_mask);
-    out.position = to_device_position_impl(clipped.position);
-    out.backdrop_id = instance_id;
+fn vs_backdrop_soft(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> BackdropVarying {
+    var out = backdrop_vertex(vertex_id, instance_id);
     out.shrink = blur_shrink_of(textureDimensions(t_sprite));
     return out;
 }
 
-// `fs_backdrop` over the deepest level of a blur that never grew back to full size, sampled
-// through the B-spline.
 @fragment
-fn fs_backdrop_soft(input: SoftBackdropVarying) -> @location(0) vec4<f32> {
-    let backdrop = load_backdrop(input.backdrop_id);
-    let sampled = sample_bspline(input.position.xy / input.shrink);
-    return backdrop_shade(backdrop, input.position.xy, sampled);
+fn fs_backdrop_soft(input: BackdropVarying) -> @location(0) vec4<f32> {
+    return backdrop_shade(input, sample_bspline(input.position.xy / input.shrink));
 }
 
 // Copies the frame into the window texel for texel. The frame can be larger than the window by
@@ -1924,9 +1957,59 @@ struct Mask {
     texture_size: vec2<f32>,
 }
 
-@fragment
-fn fs_mask(input: BlurVarying) -> @location(0) vec4<f32> {
+// Every pixel of a layer shares these parameters. Fetch them at the four vertices
+// and keep the original pixel-centre arithmetic for fractional transforms.
+struct MaskVarying {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) source: vec4<f32>,
+    @location(1) @interpolate(flat) fade: vec4<f32>,
+    @location(2) @interpolate(flat) transform: vec4<f32>,
+    @location(3) @interpolate(flat) fades: vec4<f32>,
+    @location(4) @interpolate(flat) clip: vec4<f32>,
+    @location(5) @interpolate(flat) corners: vec4<f32>,
+    @location(6) @interpolate(flat) texture: vec4<f32>,
+    @location(7) @interpolate(flat) scale: f32,
+    @location(8) @interpolate(flat) smoothing: f32,
+    @location(9) @interpolate(flat) radius: f32,
+}
+
+@vertex
+fn vs_mask(@builtin(vertex_index) vertex_id: u32) -> MaskVarying {
+    let unit = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
     let mask = load_mask(0u);
+    var out = MaskVarying();
+    out.position = vec4<f32>(unit.x * 2.0 - 1.0, 1.0 - unit.y * 2.0, 0.0, 1.0);
+    out.source = vec4<f32>(mask.source_bounds.origin, mask.source_bounds.size);
+    out.fade = vec4<f32>(mask.fade_bounds.origin, mask.fade_bounds.size);
+    out.transform = vec4<f32>(mask.transform_origin, mask.translation);
+    out.fades = vec4<f32>(mask.fade_top, mask.fade_bottom, mask.fade_left, mask.fade_right);
+    out.clip = vec4<f32>(mask.clip.origin, mask.clip.size);
+    out.corners = pack_corners(mask.corners);
+    out.texture = vec4<f32>(mask.texture_origin, mask.texture_size);
+    out.scale = mask.scale;
+    out.smoothing = mask.corner_smoothing;
+    out.radius = mask.pad;
+    return out;
+}
+
+fn unpack_mask(m: MaskVarying) -> Mask {
+    return Mask(Bounds(m.source.xy, m.source.zw), Bounds(m.fade.xy, m.fade.zw),
+        m.transform.xy, m.transform.zw, m.scale, m.fades.x, m.fades.y, m.fades.z, m.fades.w,
+        m.radius, Bounds(m.clip.xy, m.clip.zw), unpack_corners(m.corners), m.smoothing,
+        m.texture.xy, m.texture.zw);
+}
+
+// Plain layers can still scale and translate, but never fade or round their edges.
+@fragment
+fn fs_composite(input: MaskVarying) -> @location(0) vec4<f32> {
+    let mask = unpack_mask(input);
+    let point = mask_source(mask, input.position.xy);
+    return mask_sample(mask, point) * mask_edge(mask, input.position.xy, point);
+}
+
+@fragment
+fn fs_mask(input: MaskVarying) -> @location(0) vec4<f32> {
+    let mask = unpack_mask(input);
     let source_point = mask_source(mask, input.position.xy);
     let coverage = mask_coverage(mask, input.position.xy, source_point);
     if (coverage <= 0.0) {
@@ -1940,8 +2023,8 @@ fn fs_mask(input: BlurVarying) -> @location(0) vec4<f32> {
 // than pairing them, so a source point between texel centres, as a transformed layer has, gets
 // the bilinear sample of what the pass down would have stored.
 @fragment
-fn fs_mask_gaussian(input: BlurVarying) -> @location(0) vec4<f32> {
-    let mask = load_mask(0u);
+fn fs_mask_gaussian(input: MaskVarying) -> @location(0) vec4<f32> {
+    let mask = unpack_mask(input);
     let source_point = mask_source(mask, input.position.xy);
     let coverage = mask_coverage(mask, input.position.xy, source_point);
     if (coverage <= 0.0) {

@@ -1715,8 +1715,8 @@ impl WgpuRendererCore {
 
         let composite = create_pipeline(
             "composite",
-            "vs_blur",
-            "fs_mask",
+            "vs_mask",
+            "fs_composite",
             &layouts.globals,
             &layouts.instances,
             Some(&layouts.texture),
@@ -1728,7 +1728,7 @@ impl WgpuRendererCore {
 
         let masked = create_pipeline(
             "masked",
-            "vs_blur",
+            "vs_mask",
             "fs_mask",
             &layouts.globals,
             &layouts.instances,
@@ -1741,7 +1741,7 @@ impl WgpuRendererCore {
 
         let blurred = create_pipeline(
             "blurred",
-            "vs_blur",
+            "vs_mask",
             "fs_mask_gaussian",
             &layouts.globals,
             &layouts.instances,
