@@ -132,6 +132,11 @@ pub struct TouchEvent {
     /// classification, or velocity estimation, and any error it introduces
     /// must be corrected by later events for the same touch.
     pub predicted_position: Option<Point<Pixels>>,
+    /// The frame `position` belongs to, on the clock of
+    /// [`RequestFrameOptions::frame_time`](crate::RequestFrameOptions::frame_time). Velocity and
+    /// the start of a fling are measured by it, so a platform that knows when a touch happened,
+    /// rather than when it was delivered, gives both an even pace. `None` means it just happened.
+    pub time: Option<std::time::Instant>,
     /// Normalized touch force in `0.0..=1.0`, if the hardware reports it.
     pub force: Option<f32>,
 }

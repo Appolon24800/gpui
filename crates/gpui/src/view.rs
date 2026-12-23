@@ -2067,6 +2067,7 @@ mod tests {
                         phase,
                         position: crate::point(px(20.), px(y)),
                         predicted_position: None,
+                        time: None,
                         force: None,
                     }),
                     cx,

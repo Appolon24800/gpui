@@ -1977,6 +1977,8 @@ pub struct Window {
     /// Touchpad momentum, on a platform that leaves it to gpui.
     scroll_coast: Option<ScrollCoast>,
     touch_prediction_enabled: bool,
+    /// See [`Window::frame_time`].
+    frame_time: Instant,
     long_press_timer: Option<Task<()>>,
     long_press_capture: Option<EntityId>,
     pub(crate) refreshing: bool,
@@ -2747,6 +2749,13 @@ impl Window {
                     return;
                 }
 
+                let frame_time = request_frame_options.frame_time.unwrap_or(now);
+                handle
+                    .update(&mut cx, |_, window, _| {
+                        window.frame_time = frame_time.max(window.frame_time);
+                    })
+                    .log_err();
+
                 let pending_next_frame_callbacks = next_frame_callbacks.take();
                 if !pending_next_frame_callbacks.is_empty() {
                     let callbacks_start = crate::frame_stats::start();
@@ -3241,6 +3250,7 @@ impl Window {
             touch_gestures: TouchGestureRecognizer::new(gesture_tuning),
             scroll_coast: cx.platform.coasts_scrolls().then(ScrollCoast::new),
             touch_prediction_enabled: true,
+            frame_time: Instant::now(),
             long_press_timer: None,
             long_press_capture: None,
             refreshing: false,
@@ -3881,6 +3891,13 @@ impl Window {
     /// await points in async code.
     pub fn to_async(&self, cx: &App) -> AsyncWindowContext {
         AsyncWindowContext::new_context(cx.to_async(), self.handle)
+    }
+
+    /// The display refresh the current frame is drawn for, or when the frame began on a platform
+    /// that does not say. It never goes back. Motion follows it rather than the current time,
+    /// which moves unevenly because no two frames begin equally long after their refresh.
+    pub fn frame_time(&self) -> Instant {
+        self.frame_time
     }
 
     /// Schedule the given closure to be run directly after the current frame is rendered.
@@ -9173,11 +9190,12 @@ impl Window {
         self.on_next_frame(|window, cx| {
             let position = window.mouse_position;
             let scale_factor = window.scale_factor();
+            let frame_time = window.frame_time;
             let Some(coast) = window.scroll_coast.as_mut() else {
                 return;
             };
             coast.ticking = false;
-            if let Some(step) = coast.tick(position, scale_factor) {
+            if let Some(step) = coast.tick_at(position, frame_time, scale_factor) {
                 cx.propagate_event = true;
                 window.dispatch_mouse_event(&step, cx);
             }
@@ -9194,7 +9212,11 @@ impl Window {
     fn schedule_touch_momentum_tick(&mut self) {
         self.on_next_frame(|window, cx| {
             let scale_factor = window.scale_factor();
-            if let Some(gesture) = window.touch_gestures.tick_momentum(scale_factor) {
+            let frame_time = window.frame_time;
+            if let Some(gesture) = window
+                .touch_gestures
+                .tick_momentum_at(frame_time, scale_factor)
+            {
                 window.dispatch_recognized_touch_gesture(gesture, cx);
             }
             if window.touch_gestures.has_momentum() {
@@ -14299,6 +14321,7 @@ mod tests {
                         phase,
                         position: point(px(x), px(0.)),
                         predicted_position: None,
+                        time: None,
                         force: None,
                     }
                     .to_platform_input(),

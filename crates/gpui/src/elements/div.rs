@@ -5334,6 +5334,7 @@ mod tests {
                 phase,
                 position,
                 predicted_position: None,
+                time: None,
                 force: None,
             }
             .to_platform_input()
@@ -5657,6 +5658,7 @@ mod tests {
                         phase: TouchPhase::Started,
                         position: touch_position,
                         predicted_position: None,
+                        time: None,
                         force: None,
                     }
                     .to_platform_input(),
@@ -5683,6 +5685,7 @@ mod tests {
                         phase: TouchPhase::Moved,
                         position: moved_position,
                         predicted_position: None,
+                        time: None,
                         force: None,
                     }
                     .to_platform_input(),
@@ -5704,6 +5707,7 @@ mod tests {
                         phase: TouchPhase::Ended,
                         position: moved_position,
                         predicted_position: None,
+                        time: None,
                         force: None,
                     }
                     .to_platform_input(),
@@ -6127,6 +6131,7 @@ mod tests {
                     position: point(px(75.), px(75.)),
                     force: None,
                     predicted_position: None,
+                    time: None,
                 };
                 window.dispatch_event(started.clone().to_platform_input(), cx);
                 assert_eq!(*mouse_down_out_count.borrow(), 0);
@@ -6184,6 +6189,7 @@ mod tests {
                             phase,
                             position: point(px(75.), px(vertical_position)),
                             predicted_position: None,
+                            time: None,
                             force: None,
                         }
                         .to_platform_input(),

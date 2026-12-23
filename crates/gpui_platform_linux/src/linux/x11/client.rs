@@ -825,6 +825,7 @@ impl X11Client {
                         force_render: false,
                         signal_at: PlatformFrameSignal::capture(Instant::now),
                         signal_source: FrameRequestSource::NativeCallback,
+                        frame_time: None,
                     });
                 }
             }
@@ -2154,6 +2155,7 @@ impl X11ClientState {
                                 force_render: false,
                                 signal_at: PlatformFrameSignal::capture(|| instant),
                                 signal_source: FrameRequestSource::LocalSchedule,
+                                frame_time: None,
                             });
                         }
                         xcb_connection

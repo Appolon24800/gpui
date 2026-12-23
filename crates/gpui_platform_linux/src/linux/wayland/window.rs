@@ -1014,6 +1014,7 @@ impl WaylandWindowStatePtr {
             require_presentation,
             signal_at,
             signal_source,
+            frame_time: None,
         });
         self.update_ime_enabled();
         drop(callbacks);

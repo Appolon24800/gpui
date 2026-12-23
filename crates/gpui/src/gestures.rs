@@ -123,6 +123,11 @@ pub struct GestureTuning {
     /// Minimum release velocity, in pixels per second, required to start
     /// scroll momentum.
     pub min_fling_velocity: f32,
+    /// Whether a pan starts where the touch leaves [`Self::touch_slop`], as in
+    /// Android's own views, so the content sets off as slowly as the finger.
+    /// Without it the first step covers the slop too: the content catches up
+    /// with the finger, in one jump.
+    pub pans_from_slop: bool,
 }
 
 impl Default for GestureTuning {
@@ -134,6 +139,7 @@ impl Default for GestureTuning {
             long_press_duration: Duration::from_millis(500),
             scroll_physics: ScrollPhysics::ios(),
             min_fling_velocity: 50.,
+            pans_from_slop: false,
         }
     }
 }
@@ -512,6 +518,11 @@ const VELOCITY_WINDOW: Duration = Duration::from_millis(100);
 /// reports movement every 8–16ms while the finger is in motion.
 const VELOCITY_ASSUME_STOPPED_GAP: Duration = Duration::from_millis(40);
 
+/// How long after its last movement the lift of a finger that never stopped is reported. A touch
+/// panel notices the lift on its next scan, which is up to 1/100 s later, and repeats the last
+/// position with it.
+const RELEASE_REPORT_GAP: Duration = Duration::from_millis(10);
+
 const VELOCITY_MAX_SAMPLES: usize = 20;
 
 /// The portable recognizer behind raw touch input: it watches the
@@ -662,7 +673,7 @@ impl TouchGestureRecognizer {
         &mut self,
         event: &TouchEvent,
     ) -> SmallVec<[RecognizedTouchGesture; 2]> {
-        self.handle_event_at(event, Instant::now())
+        self.handle_event_at(event, event.time.unwrap_or_else(Instant::now))
     }
 
     fn handle_event_at(
@@ -731,16 +742,22 @@ impl TouchGestureRecognizer {
                     if accumulated.magnitude() > f64::from(self.tuning.touch_slop) {
                         // Carry the full movement so far into the first scroll
                         // step: the content catches up to the finger instead
-                        // of losing the slop distance.
+                        // of losing the slop distance, unless the platform
+                        // starts its pans from there.
                         let mut target = event.predicted_position.unwrap_or(event.position);
                         let axis = dominant_axis(accumulated);
-                        let mut delta = target - touch.start_position;
+                        let mut origin = touch.start_position;
+                        if self.tuning.pans_from_slop {
+                            let slop = self.tuning.touch_slop;
+                            origin += accumulated.map(|moved| moved.clamp(-slop, slop));
+                        }
+                        let mut delta = target - origin;
                         lock_delta_to_axis(&mut delta, axis);
                         touch.last_movement = accumulated;
                         lock_delta_to_axis(&mut touch.last_movement, axis);
                         if movements_oppose(delta, touch.last_movement) {
                             target = event.position;
-                            delta = accumulated;
+                            delta = target - origin;
                             lock_delta_to_axis(&mut delta, axis);
                         }
                         touch.emitted_position = target;
@@ -916,7 +933,16 @@ impl TouchGestureRecognizer {
                                 position: touch.start_position,
                                 direction,
                                 speed,
-                                started_at: now,
+                                // The fling carries on from the last movement,
+                                // so the content does not hold still between
+                                // that and the release.
+                                started_at: touch
+                                    .velocity_tracker
+                                    .latest_sample_time()
+                                    .filter(|latest| {
+                                        now.duration_since(*latest) <= RELEASE_REPORT_GAP
+                                    })
+                                    .unwrap_or(now),
                                 duration,
                                 emitted_distance,
                                 emitted: point(
@@ -1077,12 +1103,9 @@ impl TouchGestureRecognizer {
     /// Advances post-fling momentum by one frame, returning the scroll step to dispatch. It is
     /// `None` when no momentum is in progress, and on frames where the fling has not moved a
     /// whole device pixel at `scale_factor` yet, which the window keeps ticking through. The final
-    /// step carries [`TouchPhase::Ended`] to close the synthetic scroll stream.
-    pub(crate) fn tick_momentum(&mut self, scale_factor: f32) -> Option<RecognizedTouchGesture> {
-        self.tick_momentum_at(Instant::now(), scale_factor)
-    }
-
-    fn tick_momentum_at(
+    /// step carries [`TouchPhase::Ended`] to close the synthetic scroll stream. `now` is
+    /// [`Window::frame_time`](crate::Window::frame_time), so the steps are as even as the frames.
+    pub(crate) fn tick_momentum_at(
         &mut self,
         now: Instant,
         scale_factor: f32,
@@ -1213,15 +1236,7 @@ impl ScrollCoast {
     /// `None` when no coast is in progress, and on frames where the coast has not moved a whole
     /// device pixel at `scale_factor` yet, which the window keeps ticking through. The final step
     /// carries [`TouchPhase::Ended`].
-    pub(crate) fn tick(
-        &mut self,
-        position: Point<Pixels>,
-        scale_factor: f32,
-    ) -> Option<ScrollEvent> {
-        self.tick_at(position, Instant::now(), scale_factor)
-    }
-
-    fn tick_at(
+    pub(crate) fn tick_at(
         &mut self,
         position: Point<Pixels>,
         now: Instant,
@@ -1623,6 +1638,53 @@ mod tests {
             panic!("expected scroll, got {recognized:?}");
         };
         assert_eq!(scroll.delta.pixel_delta(px(16.)), point(px(20.), px(0.)));
+    }
+
+    #[test]
+    fn a_pan_from_the_slop_sets_off_without_a_jump() {
+        let mut recognizer = TouchGestureRecognizer::new(GestureTuning {
+            pans_from_slop: true,
+            ..GestureTuning::default()
+        });
+        let now = Instant::now();
+        let touch = TouchId(1);
+        recognizer.handle_event_at(&touch_event(touch, TouchPhase::Started, 100., 100.), now);
+
+        let mut steps = Vec::new();
+        for (n, y) in [97., 93., 90., 87., 84.].into_iter().enumerate() {
+            let recognized = recognizer.handle_event_at(
+                &touch_event(touch, TouchPhase::Moved, 100., y),
+                now + Duration::from_millis(8) * (n as u32 + 1),
+            );
+            for gesture in recognized {
+                let RecognizedTouchGesture::Scroll(scroll) = gesture else {
+                    panic!("expected scroll, got {gesture:?}");
+                };
+                steps.push(f32::from(scroll.delta.pixel_delta(px(16.)).y));
+            }
+        }
+        assert_eq!(steps, [-2., -3., -3.]);
+    }
+
+    #[test]
+    fn touches_delivered_together_fling_at_the_speed_they_were_made_at() {
+        let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
+        let landed = Instant::now();
+        let touch = TouchId(1);
+        let at = |ms: u64, phase, y| TouchEvent {
+            time: Some(landed + Duration::from_millis(ms)),
+            ..touch_event(touch, phase, 100., y)
+        };
+        recognizer.handle_event(&at(0, TouchPhase::Started, 500.));
+        for n in 1..=10u16 {
+            let y = 500. - 8. * f32::from(n);
+            recognizer.handle_event(&at(u64::from(n) * 8, TouchPhase::Moved, y));
+        }
+        recognizer.handle_event(&at(84, TouchPhase::Ended, 420.));
+        let momentum = recognizer.momentum.expect("a moving finger flings");
+        assert!((momentum.speed - 1000.).abs() < 20., "{}", momentum.speed);
+        let last_moved = landed + Duration::from_millis(80);
+        assert_eq!(momentum.started_at, last_moved, "it carries on from there");
     }
 
     #[test]
@@ -2501,6 +2563,7 @@ mod tests {
             phase,
             position: point(px(x), px(y)),
             predicted_position: None,
+            time: None,
             force: None,
         }
     }
