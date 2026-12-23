@@ -2120,6 +2120,16 @@ fn fs_mask(input: MaskVarying) -> @location(0) vec4<f32> {
     return mask_sample(mask, source_point) * coverage;
 }
 
+// `fs_composite` and `fs_mask` where they come to a plain copy: the pixels of
+// `MaskParams::copied`, whose sample is one tap that nothing holds back and whose coverage is 1.
+@fragment
+fn fs_copy(input: MaskVarying) -> @location(0) vec4<f32> {
+    let source_point = input.transform.xy
+        + (input.position.xy - input.transform.zw - input.transform.xy) / input.scale;
+    let uv = (source_point - input.texture.xy) / input.texture.zw;
+    return textureSampleLevel(t_sprite, s_sprite, uv, 0.0);
+}
+
 // `fs_mask` for a layer the gaussian has only blurred across, which runs the pass down on the
 // way into the frame with `pad` as its standard deviation. It takes one tap per texel rather
 // than pairing them, so a source point between texel centres, as a transformed layer has, gets
