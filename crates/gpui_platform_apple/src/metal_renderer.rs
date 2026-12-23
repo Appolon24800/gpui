@@ -46,7 +46,7 @@ use std::{
     ptr, slice,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -189,6 +189,12 @@ pub struct MetalRenderer {
     opaque: bool,
     /// Whether the last scene drawn to the layer let native views show through it.
     shows_native_views: bool,
+    /// When the last `draw` asked `nextDrawable` for a drawable and when it
+    /// got one, or `None` if it got none.
+    drawable_wait: Option<Range<Instant>>,
+    /// GPU time of the last frame `draw` rendered that finished, in
+    /// nanoseconds; zero until one has. Written by its completion handler.
+    last_gpu_time: Arc<AtomicU64>,
     command_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     path_tiles_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     shadows_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
@@ -200,7 +206,6 @@ pub struct MetalRenderer {
     surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     native_views_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     backdrops_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    backdrop_punch_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     gaussian_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     pyramid_down_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     pyramid_up_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
@@ -472,9 +477,6 @@ impl MetalRenderer {
             false,
         )?;
 
-        // A backdrop mixes the blurred copy into what it covers rather than laying it over:
-        // the punch scales the destination by `1 - k`, the draw after it adds `blurred * k`.
-        // Laying it over cost a see-through window its transparency.
         let backdrops_pipeline_state = build_filter_pipeline_state(
             &device,
             &library,
@@ -482,16 +484,7 @@ impl MetalRenderer {
             "backdrop_vertex",
             "backdrop_fragment",
             MTLPixelFormat::BGRA8Unorm,
-            FilterBlend::Add,
-        )?;
-        let backdrop_punch_pipeline_state = build_filter_pipeline_state(
-            &device,
-            &library,
-            "backdrop_punch",
-            "backdrop_vertex",
-            "backdrop_punch_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            FilterBlend::Punch,
+            FilterBlend::Mix,
         )?;
         let gaussian_pipeline_state = build_filter_pipeline_state(
             &device,
@@ -588,6 +581,8 @@ impl MetalRenderer {
             is_unified_memory,
             opaque,
             shows_native_views: false,
+            drawable_wait: None,
+            last_gpu_time: Arc::default(),
             command_queue,
             path_tiles_pipeline_state,
             shadows_pipeline_state,
@@ -599,7 +594,6 @@ impl MetalRenderer {
             surfaces_pipeline_state,
             native_views_pipeline_state,
             backdrops_pipeline_state,
-            backdrop_punch_pipeline_state,
             gaussian_pipeline_state,
             pyramid_down_pipeline_state,
             pyramid_up_pipeline_state,
@@ -640,6 +634,19 @@ impl MetalRenderer {
 
     pub fn presents_with_transaction(&self) -> bool {
         self.presents_with_transaction
+    }
+
+    /// When the last [`Self::draw`] asked `nextDrawable` for a drawable and
+    /// when it got one, or `None` if it got none.
+    pub fn drawable_wait(&self) -> Option<Range<Instant>> {
+        self.drawable_wait.clone()
+    }
+
+    /// GPU time of the last frame [`Self::draw`] rendered that finished, once
+    /// one has.
+    pub fn last_gpu_time(&self) -> Option<Duration> {
+        let nanos = self.last_gpu_time.load(Ordering::Relaxed);
+        (nanos > 0).then_some(Duration::from_nanos(nanos))
     }
 
     pub fn set_presents_with_transaction(&mut self, presents_with_transaction: bool) {
@@ -749,7 +756,10 @@ impl MetalRenderer {
             self.shows_native_views = shows_native_views;
             layer.setOpaque(self.opaque && !shows_native_views);
         }
-        let Some(drawable) = layer.nextDrawable() else {
+        let asked_at = Instant::now();
+        let drawable = layer.nextDrawable();
+        self.drawable_wait = drawable.is_some().then(|| asked_at..Instant::now());
+        let Some(drawable) = drawable else {
             log::error!(
                 "failed to retrieve next drawable, drawable size: {:?}",
                 layer.drawableSize()
@@ -771,6 +781,24 @@ impl MetalRenderer {
                 return;
             }
         };
+        let last_gpu_time = self.last_gpu_time.clone();
+        let block = RcBlock::new(
+            move |command_buffer: ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                // SAFETY: Metal passes a non-null command buffer that stays valid
+                // for the duration of the call, and the block doesn't keep it.
+                let command_buffer = unsafe { command_buffer.as_ref() };
+                let (start, end) = (command_buffer.GPUStartTime(), command_buffer.GPUEndTime());
+                // Metal leaves GPUStartTime at 0.0 when GPU timing data is unavailable.
+                if start > 0.0 && end > start {
+                    last_gpu_time.store(((end - start) * 1e9) as u64, Ordering::Relaxed);
+                }
+            },
+        );
+        // SAFETY: Metal copies the block and invokes it once after this frame completes.
+        // It only stores to an atomic it holds a reference to.
+        unsafe {
+            command_buffer.addCompletedHandler(RcBlock::as_ptr(&block));
+        }
 
         self.frame_pacing.in_flight.fetch_add(1, Ordering::SeqCst);
         let pacing = self.frame_pacing.clone();
@@ -1827,7 +1855,7 @@ impl MetalRenderer {
             return;
         }
 
-        command_encoder.setRenderPipelineState(&self.backdrop_punch_pipeline_state);
+        command_encoder.setRenderPipelineState(&self.backdrops_pipeline_state);
         // SAFETY: The scene's backdrop range matches the uploaded shader layouts and slots. Metal
         // retains the buffers and texture, writer.finish publishes their writes, and viewport
         // bytes are copied.
@@ -1854,19 +1882,6 @@ impl MetalRenderer {
             );
             command_encoder
                 .setFragmentTexture_atIndex(Some(source), FilterInputIndex::Source as usize);
-            // The hole first, the blurred copy into it second: together they are
-            // `dst = mix(dst, blurred, k)`, which leaves a see-through window as clear as it was.
-            command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
-                MTLPrimitiveType::TriangleStrip,
-                0,
-                4,
-                backdrops.len(),
-                backdrops.start,
-            );
-        }
-        command_encoder.setRenderPipelineState(&self.backdrops_pipeline_state);
-        // SAFETY: The same bindings serve the second pipeline, which shares the backdrop shader's slots.
-        unsafe {
             command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
                 MTLPrimitiveType::TriangleStrip,
                 0,
@@ -2821,11 +2836,9 @@ enum FilterBlend {
     Replace,
     /// Premultiplied source-over.
     Over,
-    /// Adds itself to the destination, for the second half of a backdrop's mix.
-    Add,
-    /// Keeps `1 - src.a` of the destination and contributes nothing of its own, for the first
-    /// half of a backdrop's mix.
-    Punch,
+    /// Dual-source `src0 + dst * (1 - src1.a)`, which mixes a backdrop into what it covers in
+    /// one blend and so rounds to the 8-bit target once.
+    Mix,
 }
 
 fn build_filter_pipeline_state(
@@ -2855,8 +2868,7 @@ fn build_filter_pipeline_state(
     if let Some((source, destination)) = match blend {
         FilterBlend::Replace => None,
         FilterBlend::Over => Some((MTLBlendFactor::One, MTLBlendFactor::OneMinusSourceAlpha)),
-        FilterBlend::Add => Some((MTLBlendFactor::One, MTLBlendFactor::One)),
-        FilterBlend::Punch => Some((MTLBlendFactor::Zero, MTLBlendFactor::OneMinusSourceAlpha)),
+        FilterBlend::Mix => Some((MTLBlendFactor::One, MTLBlendFactor::OneMinusSource1Alpha)),
     } {
         color_attachment.setRgbBlendOperation(MTLBlendOperation::Add);
         color_attachment.setAlphaBlendOperation(MTLBlendOperation::Add);

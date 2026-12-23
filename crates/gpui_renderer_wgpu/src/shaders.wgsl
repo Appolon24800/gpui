@@ -1659,10 +1659,11 @@ fn backdrop_coverage(input: BackdropVarying) -> f32 {
 // Over an opaque frame the two are the same picture, since a copy of alpha one hides whatever
 // it is laid over. Over a see-through window they are not: a copy of alpha `a` laid over the
 // same `a` leaves `a + a(1 - a)`, so every frosted surface came out denser than the window
-// around it, at its worst exactly halfway down the transparency slider. The mix takes two
-// draws over one instance buffer, `fs_backdrop_punch` for `dst *= (1 - k)` and this one, drawn
-// additively, for `dst += blurred * k`; a single blend cannot carry both k and the sample's
-// own alpha out of one fragment.
+// around it, at its worst exactly halfway down the transparency slider. With dual-source
+// blending the mix is one draw, `fs_backdrop_mix`. Without it the mix takes two draws over one
+// instance buffer, `fs_backdrop_punch` for `dst *= (1 - k)` and this one, drawn additively, for
+// `dst += blurred * k`, since a single blend cannot carry both k and the sample's own alpha out
+// of one fragment.
 //
 // The tint mixes the copy towards its colour by its amount, alpha and all, so a surface whose
 // tint carries the window's own alpha comes out as see-through as the window over whatever it
@@ -1675,21 +1676,30 @@ fn fs_backdrop(input: BackdropVarying) -> @location(0) vec4<f32> {
     return backdrop_shade(input, sampled);
 }
 
-// The blurred copy, tinted, saturated and scaled by coverage and opacity for the additive pass.
+// The blurred copy, tinted, saturated and scaled by the mix amount for the additive half of the
+// mix.
 fn backdrop_shade(input: BackdropVarying, sampled: vec4<f32>) -> vec4<f32> {
+    return backdrop_tinted(input, sampled) * backdrop_amount(input);
+}
+
+// The blurred copy `sampled`, saturated and tinted.
+fn backdrop_tinted(input: BackdropVarying, sampled: vec4<f32>) -> vec4<f32> {
     let luma = dot(sampled.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
     let vivid = clamp(mix(vec3<f32>(luma), sampled.rgb, input.style.z), vec3<f32>(0.0), vec3<f32>(sampled.a));
     let tint = input.tint;
-    let tinted = mix(vec4<f32>(vivid, sampled.a), vec4<f32>(tint.rgb * tint.a, tint.a), input.style.w);
+    return mix(vec4<f32>(vivid, sampled.a), vec4<f32>(tint.rgb * tint.a, tint.a), input.style.w);
+}
 
-    return tinted * backdrop_coverage(input) * input.style.y;
+// The mix amount k: the backdrop's coverage at this pixel times its opacity.
+fn backdrop_amount(input: BackdropVarying) -> f32 {
+    return saturate(backdrop_coverage(input) * input.style.y);
 }
 
 /// The hole the blurred copy lands in: alpha alone, blended so the destination keeps `1 - k`
 /// of itself, colour and alpha together.
 @fragment
 fn fs_backdrop_punch(input: BackdropVarying) -> @location(0) vec4<f32> {
-    return vec4<f32>(0.0, 0.0, 0.0, backdrop_coverage(input) * input.style.y);
+    return vec4<f32>(0.0, 0.0, 0.0, backdrop_amount(input));
 }
 
 // --- blur --- //
