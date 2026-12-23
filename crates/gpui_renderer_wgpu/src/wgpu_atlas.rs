@@ -50,6 +50,11 @@ struct ReclaimPollState {
     stopped: bool,
 }
 
+/// How large the buffers of the belt images are staged in are, and how much one frame can put
+/// into them before they are given back.
+const BELT_CHUNK: u64 = 4 << 20;
+const BELT_KEPT: u64 = 2 * BELT_CHUNK;
+
 pub struct WgpuAtlas {
     state: Mutex<AtlasState<WgpuAtlasTextures>>,
     glyphs_invalidated: AtlasInvalidationFlag,
@@ -73,6 +78,9 @@ struct WgpuAtlasTextures {
     storage: WgpuAtlasStorage,
     /// Tiles whose pixels wait for the next frame's submission.
     uploads: Vec<Upload>,
+    /// What a phone puts the images in that a frame takes in itself, see
+    /// [`WgpuAtlasTextures::stage`], and how much it holds for the next one.
+    belt: Option<(wgpu::util::StagingBelt, u64)>,
     next_texture_generation: u64,
     dropped_textures: bool,
     dropped_texture_count: u64,
@@ -80,12 +88,13 @@ struct WgpuAtlasTextures {
     reclaim_poll: Arc<Mutex<ReclaimPollState>>,
 }
 
-/// An image [`WgpuAtlas::preload`] took in: its pixels, in rows of `bytes_per_row`, and the tile
-/// of `texture` they are for.
+/// An image the next frame carries over: its pixels, in rows of `bytes_per_row` from `offset`,
+/// and the tile of `texture` they are for.
 struct Upload {
     tile: AtlasTile,
     texture: wgpu::Texture,
     buffer: wgpu::Buffer,
+    offset: u64,
     bytes_per_row: u32,
 }
 
@@ -109,6 +118,7 @@ impl WgpuAtlas {
             color_texture_format,
             storage: WgpuAtlasStorage::default(),
             uploads: Vec::new(),
+            belt: None,
             next_texture_generation: 0,
             dropped_textures: false,
             dropped_texture_count: 0,
@@ -176,6 +186,7 @@ impl WgpuAtlas {
             tile,
             texture,
             buffer,
+            offset: 0,
             bytes_per_row,
         });
         state.adopt(key.clone(), tile, padding);
@@ -197,8 +208,8 @@ impl WgpuAtlas {
         }
     }
 
-    /// The commands that carry over what [`Self::preload`] took in since the last call. Submit
-    /// them ahead of a frame that may sample it.
+    /// The commands that carry over the images taken in since the last call. Submit them ahead
+    /// of a frame that may sample one.
     pub(crate) fn uploads(&self) -> Option<wgpu::CommandBuffer> {
         let mut state = self.state.lock();
         let textures = &mut state.backend;
@@ -216,7 +227,7 @@ impl WgpuAtlas {
                 wgpu::TexelCopyBufferInfo {
                     buffer: &upload.buffer,
                     layout: wgpu::TexelCopyBufferLayout {
-                        offset: 0,
+                        offset: upload.offset,
                         bytes_per_row: Some(upload.bytes_per_row),
                         rows_per_image: None,
                     },
@@ -224,6 +235,13 @@ impl WgpuAtlas {
                 texel_origin(&upload.texture, origin),
                 texel_extent(size),
             );
+        }
+        if let Some((belt, held)) = &mut textures.belt {
+            belt.finish_and_recall_on_submit(&encoder);
+            // It keeps every buffer it ever needed, so a rare large one starts it over.
+            if std::mem::take(held) > BELT_KEPT {
+                textures.belt = None;
+            }
         }
         Some(encoder.finish())
     }
@@ -395,6 +413,7 @@ impl WgpuAtlas {
             textures.color_texture_format = context.color_texture_format();
             textures.storage = WgpuAtlasStorage::default();
             textures.uploads.clear();
+            textures.belt = None;
             textures.dropped_textures = false;
             #[cfg(not(target_family = "wasm"))]
             {
@@ -486,7 +505,7 @@ impl AtlasBackend for WgpuAtlasTextures {
         let tile = self
             .allocate(size, kind, is_image)
             .context("failed to allocate")?;
-        self.upload_texture(tile.texture_id, tile.bounds, bytes);
+        self.upload_texture(tile, bytes);
         Ok(tile)
     }
 
@@ -649,7 +668,8 @@ impl WgpuAtlasTextures {
     }
 
     /// Stages a tile for the next submission. Android batches packed glyphs until flush.
-    fn upload_texture(&mut self, id: AtlasTextureId, bounds: Bounds<DevicePixels>, bytes: &[u8]) {
+    fn upload_texture(&mut self, tile: AtlasTile, bytes: &[u8]) {
+        let (id, bounds) = (tile.texture_id, tile.bounds);
         let Some(texture) = self.storage[id.kind]
             .textures
             .get_mut(id.index as usize)
@@ -663,7 +683,39 @@ impl WgpuAtlasTextures {
             return;
         }
 
+        if cfg!(any(target_os = "android", test)) && texture.is_image {
+            let texture = texture.texture.clone();
+            if self.stage(tile, texture.clone(), &data).is_none() {
+                write_tile(&self.queue, &texture, bounds, &data);
+            }
+            return;
+        }
+
         write_tile(&self.queue, &texture.texture, bounds, &data);
+    }
+
+    /// Puts an image into a buffer that is used again from frame to frame, for the next one to
+    /// carry over. A page shown again can bring back a dozen covers in one frame, and
+    /// `Queue::write_texture` takes new memory for each, which on a phone costs more than the
+    /// copy. `None` when there is no memory for it.
+    fn stage(&mut self, tile: AtlasTile, texture: wgpu::Texture, bytes: &[u8]) -> Option<()> {
+        let rows = Rows::of(tile.bounds.size, bytes)?;
+        let (belt, held) = self.belt.get_or_insert_with(|| {
+            let device = wgpu::Device::clone(&self.device);
+            (wgpu::util::StagingBelt::new(device, BELT_CHUNK), 0)
+        });
+        let alignment = wgpu::BufferSize::new(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT.into())?;
+        let slice = belt.allocate(wgpu::BufferSize::new(rows.len() as u64)?, alignment);
+        rows.write(bytes, &mut slice.get_mapped_range_mut().ok()?);
+        *held += rows.len() as u64;
+        self.uploads.push(Upload {
+            tile,
+            texture,
+            buffer: slice.buffer().clone(),
+            offset: slice.offset(),
+            bytes_per_row: rows.padded as u32,
+        });
+        Some(())
     }
 }
 
@@ -872,35 +924,60 @@ fn texel_extent(size: Size<DevicePixels>) -> wgpu::Extent3d {
     }
 }
 
-/// Copies an image of four bytes a texel into a buffer a texture can be filled from, and returns
-/// it with the length of its rows. `None` when the device has no memory for it or is lost.
+/// How the rows of an image of four bytes a texel lie in a buffer a texture is filled from.
+#[derive(Clone, Copy)]
+struct Rows {
+    /// The bytes of a row, and those from one row to the next.
+    row: usize,
+    padded: usize,
+    count: usize,
+}
+
+impl Rows {
+    /// `None` for an image that is empty or short of `size`.
+    fn of(size: Size<DevicePixels>, bytes: &[u8]) -> Option<Self> {
+        let row = size.width.0.max(0) as usize * 4;
+        let count = size.height.0.max(0) as usize;
+        let whole = row > 0 && count > 0 && bytes.len() >= row * count;
+        whole.then_some(Self {
+            row,
+            padded: row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize),
+            count,
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.padded * self.count
+    }
+
+    fn write(&self, bytes: &[u8], mapped: &mut wgpu::BufferViewMut) {
+        for (index, texels) in bytes.chunks_exact(self.row).take(self.count).enumerate() {
+            let start = index * self.padded;
+            mapped
+                .slice(start..start + self.row)
+                .copy_from_slice(texels);
+        }
+    }
+}
+
+/// Copies an image into a buffer of its own that a texture can be filled from, and returns it
+/// with the bytes from one row to the next. `None` when the device has no memory for it or is
+/// lost.
 fn staged(
     device: &wgpu::Device,
     size: Size<DevicePixels>,
     bytes: &[u8],
 ) -> Option<(wgpu::Buffer, u32)> {
-    let row = size.width.0.max(0) as usize * 4;
-    let padded = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
-    let height = size.height.0.max(0) as usize;
-    if row == 0 || bytes.len() < row * height {
-        return None;
-    }
+    let rows = Rows::of(size, bytes)?;
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("atlas_upload"),
-        size: (padded * height) as u64,
+        size: rows.len() as u64,
         usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::MAP_WRITE,
         mapped_at_creation: true,
     });
-    {
-        let mut mapped = buffer.slice(..).get_mapped_range_mut().ok()?;
-        for (index, texels) in bytes.chunks_exact(row).take(height).enumerate() {
-            mapped
-                .slice(index * padded..index * padded + row)
-                .copy_from_slice(texels);
-        }
-    }
+    rows.write(bytes, &mut buffer.slice(..).get_mapped_range_mut().ok()?);
     buffer.unmap();
-    Some((buffer, padded as u32))
+    Some((buffer, rows.padded as u32))
 }
 
 fn swizzle_upload_data<'a>(bytes: &'a [u8], format: wgpu::TextureFormat) -> Cow<'a, [u8]> {
