@@ -1872,6 +1872,9 @@ impl PressUp {
             // Clear the pending mouse down during the capture phase, so that it happens even if
             // another event handler stops propagation.
             DispatchPhase::Capture => {
+                // A child that stopped the last mouse up kept it from the bubble phase below. What
+                // was captured for it must not click on this one.
+                self.captured.borrow_mut().take();
                 let mut pending = self.pending.borrow_mut();
                 if pending.is_some() && self.hitbox.is_hovered(window) {
                     *self.captured.borrow_mut() = pending.take();
@@ -4983,8 +4986,8 @@ mod tests {
     use super::*;
     use crate::{
         AnyWindowHandle, AppContext as _, Context, GestureTuning, InputEvent, IntoElement,
-        Keystroke, MouseMoveEvent, ScrollDelta, TestAppContext, TouchEvent, TouchId, canvas,
-        util::FluentBuilder as _,
+        Keystroke, Modifiers, MouseMoveEvent, ScrollDelta, TestAppContext, TouchEvent, TouchId,
+        canvas, util::FluentBuilder as _,
     };
     use std::{cell::Cell, rc::Weak};
 
@@ -5148,6 +5151,43 @@ mod tests {
             draws += 1;
         }
         draws
+    }
+
+    struct NestedClickTestView {
+        outer: Rc<Cell<usize>>,
+        inner: Rc<Cell<usize>>,
+    }
+
+    impl Render for NestedClickTestView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let (outer, inner) = (self.outer.clone(), self.inner.clone());
+            div().size_full().child(
+                div()
+                    .id("outer")
+                    .size(px(100.))
+                    .on_click(move |_, _, _| outer.set(outer.get() + 1))
+                    .child(div().id("inner").size(px(20.)).on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        inner.set(inner.get() + 1);
+                    })),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn a_click_a_child_stopped_does_not_reach_its_parent_on_the_next_one(cx: &mut TestAppContext) {
+        let (outer, inner) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+        let (_, cx) = cx.add_window_view({
+            let (outer, inner) = (outer.clone(), inner.clone());
+            move |_, _| NestedClickTestView { outer, inner }
+        });
+        cx.simulate_click(point(px(10.), px(10.)), Modifiers::default());
+        assert_eq!((outer.get(), inner.get()), (0, 1));
+        // Outside both.
+        cx.simulate_click(point(px(300.), px(300.)), Modifiers::default());
+        assert_eq!((outer.get(), inner.get()), (0, 1));
+        cx.simulate_click(point(px(60.), px(60.)), Modifiers::default());
+        assert_eq!((outer.get(), inner.get()), (1, 1));
     }
 
     #[gpui::test]
