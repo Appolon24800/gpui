@@ -4243,6 +4243,48 @@ impl From<Quad> for Primitive {
     }
 }
 
+impl Quad {
+    /// The part of the quad that is one flat colour, clear of its border and its rounded
+    /// corners, with that colour. `None` for a quad filled with anything but one colour, or one
+    /// that covers pixels in part. The shader's `flat_middle` answers the same.
+    pub fn flat_middle(&self) -> Option<(Bounds<ScaledPixels>, Hsla)> {
+        let color = self.background.as_solid()?;
+        let (origin, corner) = (self.bounds.origin, self.bounds.bottom_right());
+        let on_grid = [origin.x, origin.y, corner.x, corner.y]
+            .iter()
+            .all(|edge| edge.0.fract() == 0.);
+        if !on_grid {
+            return None;
+        }
+        // A smoothed corner reaches less than twice as far along the edges as a round one.
+        let smoothed = match self.corner_smoothing > 0. {
+            true => 2.,
+            false => 1.,
+        };
+        let clear = |length: f32| match length > 0. {
+            true => length.ceil() + 1.,
+            false => 0.,
+        };
+        let (radii, borders) = (&self.corner_radii, &self.border_widths);
+        let top =
+            clear(radii.top_left.0.max(radii.top_right.0) * smoothed).max(clear(borders.top.0));
+        let bottom = clear(radii.bottom_left.0.max(radii.bottom_right.0) * smoothed)
+            .max(clear(borders.bottom.0));
+        let (left, right) = (clear(borders.left.0), clear(borders.right.0));
+        let middle = Bounds::from_corners(
+            point(
+                ScaledPixels(origin.x.0 + left),
+                ScaledPixels(origin.y.0 + top),
+            ),
+            point(
+                ScaledPixels(corner.x.0 - right),
+                ScaledPixels(corner.y.0 - bottom),
+            ),
+        );
+        (!middle.is_empty()).then_some((middle, color))
+    }
+}
+
 /// One instance of a custom shader, drawn over a rounded rectangle. Its layout is the
 /// `GpuiShaderInstance` struct of the shader prelude, so the renderers upload it as is.
 #[derive(Debug, Copy, Clone)]

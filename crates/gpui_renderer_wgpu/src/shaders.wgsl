@@ -631,7 +631,18 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
 
     let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
     let clipped = clip_to_mask(unit_vertex, cover, quad.content_mask);
-    out.position = to_device_position_impl(clipped.position);
+    var position = clipped.position;
+    // The vertices past the first four are the ring around the quad's flat middle.
+    if (vertex_id >= 4u) {
+        let low = max(cover.origin, quad.content_mask.origin);
+        let high = max(low, min(cover.origin + cover.size,
+            quad.content_mask.origin + quad.content_mask.size));
+        let middle = flat_middle(quad);
+        let inner_low = clamp(middle.origin, low, high);
+        let inner_high = clamp(middle.origin + middle.size, inner_low, high);
+        position = ring_corner(vertex_id - 4u, low, high, inner_low, inner_high);
+    }
+    out.position = to_device_position_impl(position);
     out.position.z = quad_depth(instance_id);
 
     out.border_color = hsla_to_rgba(quad.border_color);
@@ -645,6 +656,66 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
     out.background_color1 = background.color1;
     out.background_tag = background.tag;
     return out;
+}
+
+struct PlainQuadVarying {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) color: vec4<f32>,
+}
+
+// The part of a quad on the pixel grid that is one flat colour, clear of its border and its
+// rounded corners. `fs_quad` answers `blend_color(background, 1.0)` everywhere in it. `Quad`
+// answers the same in scene.rs.
+fn flat_middle(quad: Quad) -> Bounds {
+    let radii = quad.corner_radii;
+    let borders = quad.border_widths;
+    // A smoothed corner reaches less than twice as far along the edges as a round one.
+    let smoothed = select(1.0, 2.0, quad.corner_smoothing > 0.0);
+    let corners = vec2<f32>(max(radii.top_left, radii.top_right),
+        max(radii.bottom_left, radii.bottom_right)) * smoothed;
+    let around = vec4<f32>(borders.left, borders.top, borders.right, borders.bottom);
+    let border = select(vec4<f32>(0.0), ceil(around) + 1.0, around > vec4<f32>(0.0));
+    let corner = select(vec2<f32>(0.0), ceil(corners) + 1.0, corners > vec2<f32>(0.0));
+    let near = vec2<f32>(border.x, max(border.y, corner.x));
+    let far = vec2<f32>(border.z, max(border.w, corner.y));
+
+    var middle: Bounds;
+    middle.origin = quad.bounds.origin + near;
+    middle.size = quad.bounds.size - near - far;
+    return middle;
+}
+
+// The corners of a strip of ten vertices that covers what is inside `low` and `high` but not
+// inside `inner_low` and `inner_high`: the outer and the inner edge by turns, once around.
+fn ring_corner(vertex: u32, low: vec2<f32>, high: vec2<f32>, inner_low: vec2<f32>,
+    inner_high: vec2<f32>) -> vec2<f32> {
+    let corner = (vertex / 2u) % 4u;
+    let right = corner == 1u || corner == 2u;
+    let bottom = corner >= 2u;
+    if ((vertex & 1u) == 0u) {
+        return vec2<f32>(select(low.x, high.x, right), select(low.y, high.y, bottom));
+    }
+    return vec2<f32>(select(inner_low.x, inner_high.x, right),
+        select(inner_low.y, inner_high.y, bottom));
+}
+
+// The flat middle of a quad, which leaves the rest of it to `vs_quad`'s ring.
+@vertex
+fn vs_plain_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> PlainQuadVarying {
+    let quad = load_quad(instance_id);
+    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+    let clipped = clip_to_mask(unit_vertex, flat_middle(quad), quad.content_mask);
+
+    var out = PlainQuadVarying();
+    out.position = to_device_position_impl(clipped.position);
+    out.position.z = quad_depth(instance_id);
+    out.color = blend_color(hsla_to_rgba(quad.background.solid), 1.0);
+    return out;
+}
+
+@fragment
+fn fs_plain_quad(input: PlainQuadVarying) -> @location(0) vec4<f32> {
+    return input.color;
 }
 
 @fragment
@@ -1163,14 +1234,35 @@ fn blurred_rounded_rect(center_to_point: vec2<f32>, prepared: PreparedBlurredRou
     return scale * (erf7(s_inv * (min_edge + d)) - erf7(s_inv * d));
 }
 
+// The vertices of the strip a shadow is drawn as, around what its element hides. The shadow of a
+// large panel is mostly under the panel, and shading it there costs as much as where it shows.
+fn shadow_ring(vertex_id: u32, shadow: Shadow) -> vec2<f32> {
+    let low = max(shadow.bounds.origin, shadow.content_mask.origin);
+    let high = max(low, min(shadow.bounds.origin + shadow.bounds.size,
+        shadow.content_mask.origin + shadow.content_mask.size));
+
+    // The rectangle in which `fs_shadow` answers nothing. It keeps clear of the rounded corners,
+    // smoothed ones included, which reach in by less than 0.6 of their radius.
+    let radii = shadow.element_corner_radii;
+    let radius = max(max(radii.top_left, radii.top_right), max(radii.bottom_left, radii.bottom_right));
+    let inset = 0.6 * radius + 1.0;
+    var inner_low = low;
+    var inner_high = low;
+    if (shadow.inset == 0u) {
+        inner_low = clamp(shadow.element_bounds.origin + inset, low, high);
+        inner_high = clamp(shadow.element_bounds.origin + shadow.element_bounds.size - inset,
+            inner_low, high);
+    }
+
+    return ring_corner(vertex_id, low, high, inner_low, inner_high);
+}
+
 @vertex
 fn vs_shadow(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> ShadowVarying {
-    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
     var shadow = load_shadow(instance_id);
 
     var out = ShadowVarying();
-    let clipped = clip_to_mask(unit_vertex, shadow.bounds, shadow.content_mask);
-    out.position = to_device_position_impl(clipped.position);
+    out.position = to_device_position_impl(shadow_ring(vertex_id, shadow));
     out.color = hsla_to_rgba(shadow.color);
     out.shadow_id = instance_id;
     let blur = prepare_blurred_rounded_rect(shadow.shape_bounds.size, shadow.shape_corner_radii,

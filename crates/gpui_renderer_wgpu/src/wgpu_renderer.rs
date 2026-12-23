@@ -7,8 +7,8 @@ use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
     AtlasTextureId, BLUR_LEVELS, Backdrop, BlurPasses, Bounds, DEPTH_PREPASS, DOWN_VARIANCE,
-    DevicePixels, DrawOrder, GAUSSIAN_REACH, GpuSpecs, LayerEffect, PaintedPath, PathCurve,
-    PathPaint, PathTile, PrimitiveBatch, Pyramid, ScaledPixels, Scene, ShaderId, Size,
+    DevicePixels, DrawOrder, GAUSSIAN_REACH, GpuSpecs, Hsla, LayerEffect, PaintedPath, PathCurve,
+    PathPaint, PathTile, PrimitiveBatch, Pyramid, Rgba, ScaledPixels, Scene, ShaderId, Size,
     get_gamma_correction_ratios, point, quad_depth, quad_depth_scale, size,
 };
 use gpui_util::collections::FxHashMap;
@@ -95,7 +95,29 @@ fn register_gpu_wake(device: &wgpu::Device, queue: &wgpu::Queue) {
     })));
 }
 
+/// What a frame starts from. See [`WgpuRendererCore::ground`].
+struct Ground {
+    /// The batch that holds the last quad the ground stands for.
+    batch: usize,
+    /// The first quad of that batch still to be drawn.
+    quads: usize,
+    color: wgpu::Color,
+    /// The same colour as the quads give it.
+    fill: Hsla,
+}
+
 const INSTANCE_TEXTURE_TEXEL_SIZE: u64 = 16;
+
+/// How many pixels the flat middle of a quad has to cover to be drawn apart from the rest.
+const FLAT_LEAST: f32 = 40_000.;
+
+/// The vertices of a shadow: a ring of four trapezoids around the part its element hides.
+const SHADOW_RING: Range<u32> = 0..10;
+/// The vertices of a quad without its flat middle. The first four are the whole quad's.
+const QUAD_RING: Range<u32> = 4..14;
+
+/// A part of a target known to hold one opaque colour.
+type Flat = Option<(Bounds<ScaledPixels>, Hsla)>;
 
 /// The room one parameter block of a filter or composite pass takes in [`ParamSlots`]: the
 /// largest storage offset alignment an adapter may ask for, and more than any block needs.
@@ -241,6 +263,9 @@ struct WgpuPipelines {
     /// Composites a layer blurred across only, running the gaussian down on the way.
     blurred: wgpu::RenderPipeline,
     quads: wgpu::RenderPipeline,
+    /// What [`gpui::Quad::flat_middle`] answers for a quad, without the rest of the quad shader.
+    /// A phone's GPU runs a short shader several times faster than one path of a long one.
+    plain_quads: wgpu::RenderPipeline,
     opaque_quads: wgpu::RenderPipeline,
     shadows: wgpu::RenderPipeline,
     path_tiles: wgpu::RenderPipeline,
@@ -922,6 +947,9 @@ struct WgpuRendererCore {
     /// Draws every layer in place, so tests can compare lifted layers with drawn ones.
     #[cfg(test)]
     unlifted: bool,
+    /// Draws every quad with the whole quad shader, hidden ones included.
+    #[cfg(test)]
+    unabridged: bool,
     /// What the frame being recorded does with each run of backdrops, by the index of its
     /// first backdrop. Kept between frames for its allocation.
     backdrop_plans: Vec<BackdropPlan>,
@@ -1773,6 +1801,19 @@ impl WgpuRendererCore {
             &shader_module,
         );
 
+        let plain_quads = create_pipeline(
+            "plain_quads",
+            "vs_plain_quad",
+            "fs_plain_quad",
+            &layouts.globals,
+            &layouts.instances,
+            None,
+            wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(color_target.clone())],
+            false,
+            &shader_module,
+        );
+
         let opaque_quads = create_pipeline(
             "opaque_quads",
             "vs_opaque_quad",
@@ -1929,6 +1970,7 @@ impl WgpuRendererCore {
             masked,
             blurred,
             quads,
+            plain_quads,
             opaque_quads,
             shadows,
             path_tiles,
@@ -1969,6 +2011,63 @@ impl WgpuRendererCore {
         });
         pass.set_bind_group(0, globals, &[]);
         pass
+    }
+
+    /// The colour the frame can start from instead of drawing its first quads: the last opaque
+    /// one that covers all of it hides what came before, and one of the same colour drawn right
+    /// after it changes nothing. A page paints its own ground over the window's, so a frame would
+    /// shade the whole screen twice before the first thing that shows.
+    fn ground(&self, scene: &Scene, batches: &[PrimitiveBatch], filtered: bool) -> Option<Ground> {
+        #[cfg(test)]
+        if self.unabridged {
+            return None;
+        }
+        let frame = self.whole_frame();
+        let mut ground: Option<Ground> = None;
+        // Whether nothing shows yet but the ground.
+        let mut bare = true;
+        for (index, batch) in batches.iter().enumerate() {
+            // A blur reads what is under it and a layer is drawn elsewhere, so nothing drawn
+            // after the first of either can stand in for what came before.
+            let layered = filtered && scene.filtered(scene.batch_order(batch)).is_some();
+            if layered || matches!(batch, PrimitiveBatch::Backdrops(_)) {
+                break;
+            }
+            let PrimitiveBatch::Quads(range) = batch else {
+                bare = false;
+                continue;
+            };
+            for quad_index in range.clone() {
+                let quad = &scene.quads[quad_index];
+                // Only a quad that is nothing but its flat middle.
+                let plain = quad
+                    .flat_middle()
+                    .filter(|(middle, color)| *middle == quad.bounds && color.is_opaque());
+                let held = ground.as_ref().map(|ground| ground.fill).filter(|_| bare);
+                let color = plain.map(|(_, color)| color).filter(|color| {
+                    let shown = quad.bounds.intersect(&quad.content_mask.bounds);
+                    shown.intersect(&frame) == frame || held == Some(*color)
+                });
+                let Some(color) = color else {
+                    bare = false;
+                    continue;
+                };
+                let rgb = Rgba::from(color);
+                bare = true;
+                ground = Some(Ground {
+                    batch: index,
+                    quads: quad_index + 1,
+                    color: wgpu::Color {
+                        r: rgb.r.into(),
+                        g: rgb.g.into(),
+                        b: rgb.b.into(),
+                        a: 1.,
+                    },
+                    fill: color,
+                });
+            }
+        }
+        ground
     }
 
     /// The whole frame, which a blur nothing clips reads.
@@ -3002,6 +3101,8 @@ impl WgpuRendererCore {
             lift_of_effect: Vec::new(),
             #[cfg(test)]
             unlifted: false,
+            #[cfg(test)]
+            unabridged: false,
             backdrop_plans: Vec::new(),
             backdrop_key: Vec::new(),
             backdrop_scratch: KeyScratch::default(),
@@ -3183,6 +3284,8 @@ impl WgpuRendererCore {
             }
             false => None,
         };
+        let ground = self.ground(scene, &batches, filtered);
+        let clear_color = ground.as_ref().map_or(clear_color, |ground| ground.color);
         // Quad depths rely on a quad's instance index being its index in `scene.quads`.
         debug_assert!(!DEPTH_PREPASS || instance_bindings.quads.first_instance == 0);
 
@@ -3280,7 +3383,37 @@ impl WgpuRendererCore {
             let viewport_height = self.frame_size.1 as f32;
             let mut quad_cursor: u32 = 0;
             let mut path_tile_cursor = 0;
-            for batch in batches.iter().cloned() {
+            // What the frame is known to hold where only its grounds have been drawn.
+            let mut flat: Flat = ground
+                .as_ref()
+                .map(|ground| (self.whole_frame(), ground.fill));
+            for (index, mut batch) in batches.iter().cloned().enumerate() {
+                // What the ground hides is counted, not drawn.
+                if let Some(ground) = &ground
+                    && index <= ground.batch
+                {
+                    match &mut batch {
+                        PrimitiveBatch::Quads(range) if index == ground.batch => {
+                            quad_cursor += (ground.quads - range.start) as u32;
+                            range.start = ground.quads;
+                            if range.start == range.end {
+                                continue;
+                            }
+                        }
+                        PrimitiveBatch::Quads(range) => {
+                            quad_cursor += range.len() as u32;
+                            continue;
+                        }
+                        PrimitiveBatch::Paths(range) => {
+                            path_tile_cursor += scene.paths[range.clone()]
+                                .iter()
+                                .map(PaintedPath::tile_count)
+                                .sum::<usize>();
+                            continue;
+                        }
+                        _ => continue,
+                    }
+                }
                 wanted.clear();
                 if filtered && let Some(index) = scene.filtered(scene.batch_order(&batch)) {
                     layer_cache::filter_chain(scene, index, &mut wanted);
@@ -3422,6 +3555,7 @@ impl WgpuRendererCore {
                 }
 
                 if reused.is_some() {
+                    flat = None;
                     match &batch {
                         PrimitiveBatch::Quads(range) => quad_cursor += range.len() as u32,
                         PrimitiveBatch::Paths(range) => {
@@ -3453,6 +3587,10 @@ impl WgpuRendererCore {
                         minimum_depth,
                         maximum_depth,
                     );
+                }
+
+                if !stack.is_empty() || !matches!(batch, PrimitiveBatch::Quads(_)) {
+                    flat = None;
                 }
 
                 match batch {
@@ -3558,10 +3696,12 @@ impl WgpuRendererCore {
                             _ => {}
                         }
                         self.draw_batch(
+                            scene,
                             batch,
                             &instance_bindings,
                             !stack.is_empty(),
                             tiles_start..path_tile_cursor,
+                            &mut flat,
                             &mut pass,
                         )?;
                     }
@@ -4240,10 +4380,12 @@ impl WgpuRendererCore {
                 scissor = Some(content);
             }
             self.draw_batch(
+                scene,
                 batch,
                 bindings,
                 true,
                 tiles_start..path_tile_cursor,
+                &mut None,
                 &mut pass,
             )?;
         }
@@ -4913,19 +5055,63 @@ impl WgpuRendererCore {
     /// paths.
     fn draw_batch(
         &mut self,
+        scene: &Scene,
         batch: PrimitiveBatch,
         bindings: &InstanceBindings,
         layered: bool,
         tiles: Range<usize>,
+        flat: &mut Flat,
         pass: &mut wgpu::RenderPass<'_>,
     ) -> Result<()> {
         match batch {
-            PrimitiveBatch::Quads(range) => self.draw_instances(
-                &bindings.quads,
-                &self.resources().pipelines.quads,
-                instance_range(range),
-                pass,
-            ),
+            PrimitiveBatch::Quads(range) => {
+                let pipelines = &self.resources().pipelines;
+                let quads = &bindings.quads;
+                let mut start = range.start;
+                for index in range.clone() {
+                    #[cfg(test)]
+                    if self.unabridged {
+                        break;
+                    }
+                    let quad = &scene.quads[index];
+                    let area =
+                        |bounds: Bounds<ScaledPixels>| bounds.size.width.0 * bounds.size.height.0;
+                    let middle = match area(quad.bounds) >= FLAT_LEAST {
+                        true => quad.flat_middle(),
+                        false => None,
+                    };
+                    let Some((middle, color)) =
+                        middle.filter(|(middle, _)| area(*middle) >= FLAT_LEAST)
+                    else {
+                        *flat = None;
+                        continue;
+                    };
+                    let before = instance_range(start..index);
+                    self.draw_instances(quads, &pipelines.quads, before, pass);
+                    start = index + 1;
+                    let this = instance_range(index..start);
+                    if middle != quad.bounds {
+                        self.draw_vertices(quads, &pipelines.quads, QUAD_RING, this.clone(), pass);
+                    }
+                    let shown = middle.intersect(&quad.content_mask.bounds);
+                    let opaque = color.is_opaque();
+                    // A page's ground repeats the colour of the window's under it.
+                    let there = opaque
+                        && flat.is_some_and(|(held, fill)| {
+                            fill == color && held.intersect(&shown) == shown
+                        });
+                    if !there {
+                        self.draw_instances(quads, &pipelines.plain_quads, this, pass);
+                    }
+                    // Around the middle a border may have painted over what was flat.
+                    let bordered = quad.border_widths != gpui::Edges::default();
+                    if !there || bordered {
+                        *flat = opaque.then_some((shown, color));
+                    }
+                }
+                let rest = instance_range(start..range.end);
+                self.draw_instances(quads, &pipelines.quads, rest, pass);
+            }
             PrimitiveBatch::Shaders { shader, range } => {
                 if let Some(pipeline) = self.custom_pipeline(shader) {
                     // A custom shader reads globals of its own, so the renderer's go back once
@@ -4936,9 +5122,10 @@ impl WgpuRendererCore {
                     pass.set_bind_group(0, &resources.globals_bind_group, &[]);
                 }
             }
-            PrimitiveBatch::Shadows(range) => self.draw_instances(
+            PrimitiveBatch::Shadows(range) => self.draw_vertices(
                 &bindings.shadows,
                 &self.resources().pipelines.shadows,
+                SHADOW_RING,
                 instance_range(range),
                 pass,
             ),
@@ -5006,13 +5193,25 @@ impl WgpuRendererCore {
         range: Range<u32>,
         pass: &mut wgpu::RenderPass<'_>,
     ) {
+        self.draw_vertices(instances, pipeline, 0..4, range, pass);
+    }
+
+    /// Draws each instance as a strip of `vertices`.
+    fn draw_vertices(
+        &self,
+        instances: &InstanceBinding,
+        pipeline: &wgpu::RenderPipeline,
+        vertices: Range<u32>,
+        range: Range<u32>,
+        pass: &mut wgpu::RenderPass<'_>,
+    ) {
         if range.is_empty() {
             return;
         }
         pass.set_pipeline(pipeline);
         pass.set_bind_group(1, &instances.bind_group, &[]);
         pass.draw(
-            0..4,
+            vertices,
             instances.first_instance + range.start..instances.first_instance + range.end,
         );
     }
@@ -7410,6 +7609,83 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn quads_in_parts_draw_as_whole_ones() -> anyhow::Result<()> {
+        let size = device_size(320, 240);
+        // A small fixed sequence stands in for chance, so a failure comes back.
+        let mut state = 7u32;
+        let mut next = move |below: u32| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) % below
+        };
+        let mut abridged = WgpuHeadlessRenderer::new()?;
+        let mut whole = WgpuHeadlessRenderer::new()?;
+        whole.core.unabridged = true;
+        let size_of =
+            |width: f32, height: f32| gpui::size(ScaledPixels(width), ScaledPixels(height));
+        let mut started = 0;
+        for case in 0..400 {
+            let mut scene = Scene::default();
+            let mut color = Hsla::default();
+            for _ in 0..next(7) + 1 {
+                // Often the colour before it, as a page's ground repeats the window's.
+                if next(3) > 0 {
+                    let unit = |value: u32| value as f32 / 255.;
+                    color = gpui::hsla(unit(next(256)), unit(next(256)), unit(next(256)), 1.);
+                }
+                let mut quad = match next(3) {
+                    0 => solid_quad(0., 0., 320., 240., color),
+                    1 => solid_quad(-8., -8., 400., 300., color),
+                    _ => solid_quad(
+                        next(160) as f32,
+                        next(120) as f32 + next(2) as f32 * 0.5,
+                        next(320) as f32,
+                        next(240) as f32,
+                        color,
+                    ),
+                };
+                if next(6) == 0 {
+                    quad.background = color.opacity(0.4).into();
+                }
+                if next(2) == 0 {
+                    let mut radius = || ScaledPixels(next(4) as f32 * 17.5);
+                    quad.corner_radii = gpui::Corners {
+                        top_left: radius(),
+                        top_right: radius(),
+                        bottom_right: radius(),
+                        bottom_left: radius(),
+                    };
+                    quad.corner_smoothing = [0., 0.6, 1.][next(3) as usize];
+                }
+                if next(3) == 0 {
+                    let mut width = || ScaledPixels(next(4) as f32 * 1.5);
+                    quad.border_widths = gpui::Edges {
+                        top: width(),
+                        right: width(),
+                        bottom: width(),
+                        left: width(),
+                    };
+                    quad.border_color = gpui::hsla(0.1, 0.8, 0.5, 0.3 + next(3) as f32 * 0.35);
+                }
+                if next(4) == 0 {
+                    quad.content_mask.bounds = Bounds {
+                        origin: point(ScaledPixels(next(90) as f32), ScaledPixels(next(70) as f32)),
+                        size: size_of(next(300) as f32, next(220) as f32),
+                    };
+                }
+                scene.insert_primitive(quad);
+            }
+            scene.finish();
+            let image = abridged.render_scene_to_image(&scene, size)?;
+            let expected = whole.render_scene_to_image(&scene, size)?;
+            let batches: Vec<_> = scene.batches().collect();
+            started += usize::from(abridged.core.ground(&scene, &batches, false).is_some());
+            assert_eq!(image.as_raw(), expected.as_raw(), "case {case}");
+        }
+        assert!(started > 40, "only {started} frames had a ground");
+        Ok(())
+    }
+
     #[test]
     fn headless_renderer_reuses_target_for_same_size() -> anyhow::Result<()> {
         let mut renderer = WgpuHeadlessRenderer::new()?;
