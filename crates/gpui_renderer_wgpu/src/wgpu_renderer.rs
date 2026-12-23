@@ -439,6 +439,89 @@ impl ShaderCompiler {
     }
 }
 
+/// The pipelines a renderer draws with and what they share, which can be built before there is a
+/// renderer. See [`WgpuContext::prepare`].
+pub(crate) struct PreparedPipelines {
+    #[cfg(target_os = "android")]
+    device: Arc<wgpu::Device>,
+    layouts: WgpuBindGroupLayouts,
+    pipelines: WgpuPipelines,
+    store: Option<Arc<PipelineStore>>,
+}
+
+impl PreparedPipelines {
+    /// The ones [`WgpuContext::prepare`] built when they fit the window, or new ones.
+    fn take(
+        context: &WgpuContext,
+        target_format: wgpu::TextureFormat,
+        alpha_mode: wgpu::CompositeAlphaMode,
+    ) -> Self {
+        #[cfg(target_os = "android")]
+        if let Some(prepared) = context.prepared_pipelines()
+            && prepared.suit(target_format, alpha_mode)
+        {
+            return prepared;
+        }
+        Self::new(context, target_format, alpha_mode)
+    }
+
+    fn new(
+        context: &WgpuContext,
+        target_format: wgpu::TextureFormat,
+        alpha_mode: wgpu::CompositeAlphaMode,
+    ) -> Self {
+        let device = &context.device;
+        let uses_texture_instance_data = context.uses_texture_instance_data();
+        let layouts =
+            WgpuRendererCore::create_bind_group_layouts(device, uses_texture_instance_data);
+        let store = PipelineStore::open(device, &context.adapter.get_info());
+        let pipelines = WgpuRendererCore::create_pipelines(
+            device,
+            &layouts,
+            target_format,
+            alpha_mode,
+            context.supports_dual_source_blending(),
+            uses_texture_instance_data,
+            store.as_ref(),
+        );
+        Self {
+            #[cfg(target_os = "android")]
+            device: Arc::clone(device),
+            layouts,
+            pipelines,
+            store,
+        }
+    }
+
+    /// The pipelines for the window a phone is about to show, whose surface every driver offers
+    /// in this format and which has nothing behind it. [`Self::suit`] tells when that was wrong.
+    #[cfg(target_os = "android")]
+    pub(crate) fn for_phone(context: &WgpuContext) -> Self {
+        Self::new(
+            context,
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::CompositeAlphaMode::Opaque,
+        )
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn are_for(&self, device: &Arc<wgpu::Device>) -> bool {
+        Arc::ptr_eq(&self.device, device)
+    }
+
+    /// Whether they draw into a surface of `target_format` that blends by `alpha_mode`.
+    #[cfg(target_os = "android")]
+    fn suit(
+        &self,
+        target_format: wgpu::TextureFormat,
+        alpha_mode: wgpu::CompositeAlphaMode,
+    ) -> bool {
+        let premultiplied = alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied;
+        self.pipelines.custom_target.format == target_format
+            && self.pipelines.premultiplied_alpha == premultiplied
+    }
+}
+
 struct WgpuBindGroupLayouts {
     globals: wgpu::BindGroupLayout,
     shader_globals: wgpu::BindGroupLayout,
@@ -1240,6 +1323,11 @@ impl WgpuRenderer {
             raw_display_handle: None,
             raw_window_handle: window_handle.as_raw(),
         };
+
+        #[cfg(target_os = "android")]
+        if gpu_context.borrow().is_none() {
+            *gpu_context.borrow_mut() = WgpuContext::prepared();
+        }
 
         // Use the existing context's instance if available, otherwise create a new one.
         // The surface must be created with the same instance that will be used for
@@ -3178,18 +3266,12 @@ impl WgpuRendererCore {
         let dual_source_blending = context.supports_dual_source_blending();
         let adapter_info = context.adapter.get_info();
         let software = adapter_info.device_type == wgpu::DeviceType::Cpu;
-        let bind_group_layouts =
-            Self::create_bind_group_layouts(&device, uses_texture_instance_data);
-        let pipeline_store = PipelineStore::open(&device, &adapter_info);
-        let pipelines = Self::create_pipelines(
-            &device,
-            &bind_group_layouts,
-            target_format,
-            alpha_mode,
-            dual_source_blending,
-            uses_texture_instance_data,
-            pipeline_store.as_ref(),
-        );
+        let PreparedPipelines {
+            layouts: bind_group_layouts,
+            pipelines,
+            store: pipeline_store,
+            ..
+        } = PreparedPipelines::take(context, target_format, alpha_mode);
         let atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("atlas_sampler"),
             mag_filter: wgpu::FilterMode::Linear,

@@ -1,3 +1,5 @@
+#[cfg(target_os = "android")]
+use crate::wgpu_renderer::PreparedPipelines;
 #[cfg(not(target_family = "wasm"))]
 use crate::{WgpuRenderer, WgpuSurfaceConfig};
 #[cfg(not(target_family = "wasm"))]
@@ -131,6 +133,30 @@ impl raw_window_handle::HasDisplayHandle for WebDisplaySource {
     }
 }
 
+/// What [`WgpuContext::prepare`] started for the first window. Each is handed out once.
+#[cfg(target_os = "android")]
+struct Preparing {
+    context: std::sync::mpsc::Receiver<WgpuContext>,
+    pipelines: std::sync::mpsc::Receiver<PreparedPipelines>,
+}
+
+#[cfg(target_os = "android")]
+static PREPARING: Mutex<Option<Preparing>> = Mutex::new(None);
+
+/// Android's display, which an instance made before there is a window has to be told about.
+#[cfg(target_os = "android")]
+#[derive(Debug)]
+struct AndroidDisplaySource;
+
+#[cfg(target_os = "android")]
+impl raw_window_handle::HasDisplayHandle for AndroidDisplaySource {
+    fn display_handle(
+        &self,
+    ) -> Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError> {
+        Ok(raw_window_handle::DisplayHandle::android())
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct CompositorGpuHint {
     pub vendor_id: u32,
@@ -180,6 +206,69 @@ impl WgpuContext {
                 reject_software,
             ))?;
 
+        Ok(Self::from_native_adapter_and_device(
+            instance,
+            adapter,
+            device,
+            queue,
+            dual_source_blending,
+            color_texture_format,
+        ))
+    }
+
+    /// Starts to make the first window's context and its pipelines on a thread of its own, for
+    /// an app that has other work to do before it opens that window. Loading the driver, making
+    /// a device and building the pipelines take a phone 100 ms. Only the first call does
+    /// anything.
+    #[cfg(target_os = "android")]
+    pub fn prepare() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let (made, context) = std::sync::mpsc::channel();
+            let (built, pipelines) = std::sync::mpsc::channel();
+            *PREPARING.lock() = Some(Preparing { context, pipelines });
+            std::thread::Builder::new()
+                .name("gpui-gpu".to_owned())
+                .spawn(move || {
+                    if let Some(context) = gpui::block_on(Self::new_before_surface()).log_err() {
+                        made.send(context.clone()).ok();
+                        built.send(PreparedPipelines::for_phone(&context)).ok();
+                    }
+                })
+                .log_err();
+        });
+    }
+
+    /// The context [`Self::prepare`] started, waited for, or `None` when there is none, no GPU
+    /// speaks Vulkan or an earlier window took it.
+    #[cfg(target_os = "android")]
+    pub(crate) fn prepared() -> Option<Self> {
+        PREPARING.lock().as_ref()?.context.recv().ok()
+    }
+
+    /// The pipelines [`Self::prepare`] started for this context, waited for, or `None` when it
+    /// started none.
+    #[cfg(target_os = "android")]
+    pub(crate) fn prepared_pipelines(&self) -> Option<PreparedPipelines> {
+        let pipelines = PREPARING.lock().as_ref()?.pipelines.recv().ok()?;
+        pipelines.are_for(&self.device).then_some(pipelines)
+    }
+
+    /// A context on the phone's GPU, chosen without a surface to test it against: the Vulkan
+    /// specification has every device and queue on Android present to any window. It leaves
+    /// OpenGL out, whose driver takes time and memory to load and draws only where there is no
+    /// Vulkan, and leaves software adapters to [`Self::new`].
+    #[cfg(target_os = "android")]
+    async fn new_before_surface() -> anyhow::Result<Self> {
+        let backends = wgpu::Backends::VULKAN;
+        let instance = Self::instance_on(backends, Some(Box::new(AndroidDisplaySource)));
+        let adapters = instance.enumerate_adapters(backends).await;
+        let adapter = adapters
+            .into_iter()
+            .find(|adapter| adapter.get_info().device_type != wgpu::DeviceType::Cpu)
+            .context("no GPU speaks Vulkan")?;
+        let (device, queue, dual_source_blending, color_texture_format) =
+            Self::create_device(&adapter).await?;
         Ok(Self::from_native_adapter_and_device(
             instance,
             adapter,
@@ -508,12 +597,20 @@ impl WgpuContext {
     /// Vulkan driver crashes in `vkSetDebugUtilsObjectNameEXT`, so a debug build could not start.
     #[cfg(not(target_family = "wasm"))]
     pub fn instance(display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>) -> wgpu::Instance {
+        Self::instance_on(wgpu::Backends::VULKAN | wgpu::Backends::GL, display)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn instance_on(
+        backends: wgpu::Backends,
+        display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>,
+    ) -> wgpu::Instance {
         let mut flags = wgpu::InstanceFlags::default();
         if cfg!(target_os = "android") {
             flags.remove(wgpu::InstanceFlags::DEBUG);
         }
         wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
+            backends,
             flags,
             backend_options: wgpu::BackendOptions::default(),
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
