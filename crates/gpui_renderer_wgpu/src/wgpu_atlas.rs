@@ -71,11 +71,22 @@ struct WgpuAtlasTextures {
     max_texture_size: u32,
     color_texture_format: wgpu::TextureFormat,
     storage: WgpuAtlasStorage,
+    /// Tiles whose pixels wait for the next frame's submission.
+    uploads: Vec<Upload>,
     next_texture_generation: u64,
     dropped_textures: bool,
     dropped_texture_count: u64,
     #[cfg(not(target_family = "wasm"))]
     reclaim_poll: Arc<Mutex<ReclaimPollState>>,
+}
+
+/// An image [`WgpuAtlas::preload`] took in: its pixels, in rows of `bytes_per_row`, and the tile
+/// of `texture` they are for.
+struct Upload {
+    tile: AtlasTile,
+    texture: wgpu::Texture,
+    buffer: wgpu::Buffer,
+    bytes_per_row: u32,
 }
 
 pub struct WgpuTextureInfo {
@@ -97,6 +108,7 @@ impl WgpuAtlas {
             max_texture_size,
             color_texture_format,
             storage: WgpuAtlasStorage::default(),
+            uploads: Vec::new(),
             next_texture_generation: 0,
             dropped_textures: false,
             dropped_texture_count: 0,
@@ -119,10 +131,12 @@ impl WgpuAtlas {
         )
     }
 
-    /// Takes in the first frame of `image` before anything paints it, from any thread. The tile
-    /// can be found before it is filled, which is why nothing may paint the image until this
-    /// returns. The atlas is locked only to find it a place: copying the image takes a
-    /// millisecond or more, and the thread that draws looks tiles up all the time.
+    /// Takes in the first frame of `image` before anything paints it, from any thread. The next
+    /// frame carries its pixels over, see [`Self::uploads`].
+    ///
+    /// The thread that draws looks tiles up all the time and writes to the queue in every frame,
+    /// and wgpu holds a lock of the queue for as long as `Queue::write_texture` copies. So the
+    /// pixels go into a buffer of their own, and the atlas is locked only to find them a place.
     pub(crate) fn preload(&self, image: &Arc<RenderImage>) {
         let key = AtlasKey::Image(RenderImageParams {
             image_id: image.id,
@@ -131,13 +145,24 @@ impl WgpuAtlas {
         let Some(bytes) = image.as_bytes(0) else {
             return;
         };
+        let (device, format) = {
+            let state = self.state.lock();
+            if state.contains(&key) {
+                return;
+            }
+            let textures = &state.backend;
+            (Arc::clone(&textures.device), textures.color_texture_format)
+        };
         let (size, bytes, padding) = image_tile(image.size(0), bytes);
-        let format = self.state.lock().backend.color_texture_format;
-        let data = swizzle_upload_data(&bytes, format);
+        let Some((buffer, bytes_per_row)) =
+            staged(&device, size, &swizzle_upload_data(&bytes, format))
+        else {
+            return;
+        };
 
         let mut state = self.state.lock();
-        // The device can have been replaced meanwhile, by one that wants another order.
-        if state.contains(&key) || state.backend.color_texture_format != format {
+        // The device can have been replaced meanwhile.
+        if state.contains(&key) || !Arc::ptr_eq(&state.backend.device, &device) {
             return;
         }
         let Some(tile) = state.backend.allocate(size, key.texture_kind(), true) else {
@@ -147,10 +172,14 @@ impl WgpuAtlas {
             return;
         };
         let texture = texture.texture.clone();
-        let queue = Arc::clone(&state.backend.queue);
+        state.backend.uploads.push(Upload {
+            tile,
+            texture,
+            buffer,
+            bytes_per_row,
+        });
         state.adopt(key.clone(), tile, padding);
         drop(state);
-        write_tile(&queue, &texture, tile.bounds, &data);
 
         let mut dropped = Vec::new();
         let mut preloaded = self.preloaded.lock();
@@ -166,6 +195,37 @@ impl WgpuAtlas {
         for key in &dropped {
             self.remove(key);
         }
+    }
+
+    /// The commands that carry over what [`Self::preload`] took in since the last call. Submit
+    /// them ahead of a frame that may sample it.
+    pub(crate) fn uploads(&self) -> Option<wgpu::CommandBuffer> {
+        let mut state = self.state.lock();
+        let textures = &mut state.backend;
+        if textures.uploads.is_empty() {
+            return None;
+        }
+        let mut encoder = textures
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("atlas_uploads"),
+            });
+        for upload in textures.uploads.drain(..) {
+            let Bounds { origin, size } = upload.tile.bounds;
+            encoder.copy_buffer_to_texture(
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &upload.buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(upload.bytes_per_row),
+                        rows_per_image: None,
+                    },
+                },
+                texel_origin(&upload.texture, origin),
+                texel_extent(size),
+            );
+        }
+        Some(encoder.finish())
     }
 
     pub fn take_dropped_textures(&self) -> bool {
@@ -322,6 +382,7 @@ impl WgpuAtlas {
         self.state.lock().clear(|textures| {
             textures.dropped_textures |= textures.storage.has_live_textures();
             textures.storage = WgpuAtlasStorage::default();
+            textures.uploads.clear();
         });
     }
 
@@ -333,6 +394,7 @@ impl WgpuAtlas {
             textures.queue = context.queue.clone();
             textures.color_texture_format = context.color_texture_format();
             textures.storage = WgpuAtlasStorage::default();
+            textures.uploads.clear();
             textures.dropped_textures = false;
             #[cfg(not(target_family = "wasm"))]
             {
@@ -430,6 +492,9 @@ impl AtlasBackend for WgpuAtlasTextures {
 
     fn remove(&mut self, tile: AtlasTile) {
         let id = tile.texture_id;
+        // Another image can take the tile over before the next frame.
+        self.uploads
+            .retain(|upload| upload.tile.texture_id != id || upload.tile.tile_id != tile.tile_id);
         let Some(texture_slot) = self.storage[id.kind].textures.get_mut(id.index as usize) else {
             return;
         };
@@ -770,28 +835,72 @@ fn write_tile(
 ) {
     let bytes_per_texel = texture.format().block_copy_size(None).unwrap_or(4);
     queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d {
-                x: bounds.origin.x.0 as u32,
-                y: bounds.origin.y.0 as u32,
-                z: 0,
-            },
-            aspect: wgpu::TextureAspect::All,
-        },
+        texel_origin(texture, bounds.origin),
         data,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(bounds.size.width.0 as u32 * bytes_per_texel),
             rows_per_image: None,
         },
-        wgpu::Extent3d {
-            width: bounds.size.width.0 as u32,
-            height: bounds.size.height.0 as u32,
-            depth_or_array_layers: 1,
-        },
+        texel_extent(bounds.size),
     );
+}
+
+/// Where a copy into `texture` starts.
+fn texel_origin(
+    texture: &wgpu::Texture,
+    origin: Point<DevicePixels>,
+) -> wgpu::TexelCopyTextureInfo<'_> {
+    wgpu::TexelCopyTextureInfo {
+        texture,
+        mip_level: 0,
+        origin: wgpu::Origin3d {
+            x: origin.x.0 as u32,
+            y: origin.y.0 as u32,
+            z: 0,
+        },
+        aspect: wgpu::TextureAspect::All,
+    }
+}
+
+/// How much of a texture a tile of `size` covers.
+fn texel_extent(size: Size<DevicePixels>) -> wgpu::Extent3d {
+    wgpu::Extent3d {
+        width: size.width.0 as u32,
+        height: size.height.0 as u32,
+        depth_or_array_layers: 1,
+    }
+}
+
+/// Copies an image of four bytes a texel into a buffer a texture can be filled from, and returns
+/// it with the length of its rows. `None` when the device has no memory for it or is lost.
+fn staged(
+    device: &wgpu::Device,
+    size: Size<DevicePixels>,
+    bytes: &[u8],
+) -> Option<(wgpu::Buffer, u32)> {
+    let row = size.width.0.max(0) as usize * 4;
+    let padded = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
+    let height = size.height.0.max(0) as usize;
+    if row == 0 || bytes.len() < row * height {
+        return None;
+    }
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("atlas_upload"),
+        size: (padded * height) as u64,
+        usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::MAP_WRITE,
+        mapped_at_creation: true,
+    });
+    {
+        let mut mapped = buffer.slice(..).get_mapped_range_mut().ok()?;
+        for (index, texels) in bytes.chunks_exact(row).take(height).enumerate() {
+            mapped
+                .slice(index * padded..index * padded + row)
+                .copy_from_slice(texels);
+        }
+    }
+    buffer.unmap();
+    Some((buffer, padded as u32))
 }
 
 fn swizzle_upload_data<'a>(bytes: &'a [u8], format: wgpu::TextureFormat) -> Cow<'a, [u8]> {

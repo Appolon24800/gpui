@@ -4139,9 +4139,10 @@ impl WgpuRendererCore {
         }
 
         self.upload_staged();
+        let uploads = self.atlas.uploads();
         self.resources()
             .queue
-            .submit(std::iter::once(encoder.finish()));
+            .submit(uploads.into_iter().chain([encoder.finish()]));
 
         let now = self.frame_time;
         self.resources_mut().release_targets_idle_at(now);
@@ -8102,6 +8103,73 @@ mod tests {
             copied += usize::from(mask.copied((width as u32, height as u32)).is_some());
         }
         assert!(copied > 100, "only {copied} layers were copied in part");
+        Ok(())
+    }
+
+    #[test]
+    fn a_preloaded_image_draws_as_one_taken_in_by_the_frame() -> anyhow::Result<()> {
+        use gpui::PlatformAtlas as _;
+        use std::borrow::Cow;
+
+        let cover = |edge: u32, seed: u32| {
+            let pixels = image::RgbaImage::from_fn(edge, edge, |x, y| {
+                let mixed = (x * 7 + y * 13 + seed * 59) as u8;
+                image::Rgba([mixed, mixed.wrapping_mul(3), (x ^ y) as u8, 255])
+            });
+            Arc::new(gpui::RenderImage::new(vec![image::Frame::new(pixels)]))
+        };
+        let key = |image: &gpui::RenderImage| {
+            gpui::AtlasKey::Image(gpui::RenderImageParams {
+                image_id: image.id,
+                frame_index: 0,
+            })
+        };
+        // Small ones share a texture, and the last has one of its own.
+        let covers = [cover(37, 1), cover(100, 2), cover(37, 3), cover(700, 4)];
+        let draw = |renderer: &mut WgpuHeadlessRenderer| -> anyhow::Result<image::RgbaImage> {
+            let mut scene = Scene::default();
+            for (index, cover) in covers.iter().enumerate() {
+                let tile = renderer
+                    .core
+                    .atlas
+                    .get_or_insert_with(key(cover), &mut || {
+                        let bytes = cover.as_bytes(0).unwrap_or_default();
+                        Ok(Some((cover.size(0), Cow::Borrowed(bytes))))
+                    })?
+                    .context("the image gets a tile")?;
+                let left = index as f32 * 64.;
+                let bounds = solid_quad(left, 0., 60., 60., gpui::black()).bounds;
+                scene.insert_primitive(PolychromeSprite {
+                    order: 0,
+                    pad: 0,
+                    tile,
+                    grayscale: false.into(),
+                    opacity: 1.,
+                    bounds,
+                    content_mask: ContentMask { bounds },
+                    corner_radii: Corners::default(),
+                });
+            }
+            scene.finish();
+            renderer.render_scene_to_image(&scene, device_size(256, 64))
+        };
+        let expected = draw(&mut WgpuHeadlessRenderer::new()?)?;
+
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let atlas = renderer.core.atlas.clone();
+        // One is dropped before a frame carries it over, and its place goes to another.
+        let dropped = cover(37, 9);
+        atlas.preload(&dropped);
+        atlas.remove(&key(&dropped));
+        let decoders = covers.iter().take(2).chain(covers.last()).map(|cover| {
+            let (atlas, cover) = (atlas.clone(), cover.clone());
+            std::thread::spawn(move || atlas.preload(&cover))
+        });
+        for decoder in decoders.collect::<Vec<_>>() {
+            decoder.join().expect("the decoder ran");
+        }
+        assert_eq!(draw(&mut renderer)?.as_raw(), expected.as_raw());
+        assert!(atlas.uploads().is_none(), "the frame carried them all over");
         Ok(())
     }
 
