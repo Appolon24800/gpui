@@ -2065,10 +2065,10 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
                         let tile = self.backend.insert(kind, is_image, padded_size, &padded)?;
                         inset_tile(tile, SVG_TILE_PADDING)
                     }
-                    AtlasKey::Image(_) if packs_with_border(size) => {
-                        let (padded_size, padded) = pad_image(size, &bytes);
+                    AtlasKey::Image(_) => {
+                        let (padded_size, padded, padding) = image_tile(size, &bytes);
                         let tile = self.backend.insert(kind, is_image, padded_size, &padded)?;
-                        inset_tile(tile, IMAGE_TILE_PADDING)
+                        inset_tile(tile, padding)
                     }
                     _ => self.backend.insert(kind, is_image, size, &bytes)?,
                 };
@@ -2076,6 +2076,12 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
                 Ok(Some(tile))
             }
         }
+    }
+
+    /// Takes in a tile the caller allocated from the backend and fills itself, with the border
+    /// [`image_tile`] gave its image.
+    pub fn adopt(&mut self, key: AtlasKey, tile: AtlasTile, padding: i32) {
+        self.tiles_by_key.insert(key, inset_tile(tile, padding));
     }
 
     pub fn remove(&mut self, key: &AtlasKey) {
@@ -2150,6 +2156,22 @@ const PACKED_IMAGE_SIDE: i32 = 512;
 /// Whether an image of `size` would be packed beside others and so needs a border.
 fn packs_with_border(size: Size<DevicePixels>) -> bool {
     size.width.0.max(size.height.0) <= PACKED_IMAGE_SIDE
+}
+
+/// The size and the bytes an image of `size` takes in the atlas, and how wide a border that adds
+/// around it.
+#[doc(hidden)]
+pub fn image_tile(
+    size: Size<DevicePixels>,
+    bytes: &[u8],
+) -> (Size<DevicePixels>, Cow<'_, [u8]>, i32) {
+    match packs_with_border(size) {
+        true => {
+            let (padded_size, padded) = pad_image(size, bytes);
+            (padded_size, Cow::Owned(padded), IMAGE_TILE_PADDING)
+        }
+        false => (size, Cow::Borrowed(bytes), 0),
+    }
 }
 
 /// Copies a four-bytes-per-texel image into the middle of a buffer that is

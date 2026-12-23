@@ -41,6 +41,7 @@ mod geometry;
 mod gestures;
 mod global;
 mod gpu_wake;
+mod image_preload;
 mod input;
 mod inspector;
 mod interactive;
@@ -132,6 +133,7 @@ pub use gpui_macros::{
 };
 pub use gpui_shared_string::*;
 pub use gpui_util::arc_cow::ArcCow;
+pub use image_preload::{preload_image, set_image_preloader};
 pub use input::*;
 pub use inspector::*;
 pub use interactive::*;

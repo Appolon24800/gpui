@@ -1245,6 +1245,13 @@ impl WgpuRenderer {
 
         if cfg!(target_os = "android") {
             register_gpu_wake(&context.device, &context.queue);
+            // A phone has one window, so whatever is decoded is for its atlas.
+            let atlas = Arc::downgrade(&atlas);
+            gpui::set_image_preloader(Some(Arc::new(move |image| {
+                if let Some(atlas) = atlas.upgrade() {
+                    atlas.preload(image);
+                }
+            })));
         }
         let surface_format = surface_config.format;
         let alpha_mode = surface_config.alpha_mode;
