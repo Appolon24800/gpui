@@ -3458,7 +3458,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 [[package]]
 name = "naga"
 version = "31.0.1"
-source = "git+https://github.com/Appolon24800/wgpu?rev=1fdd4c6d2b87b54c1a09ea76e7cb55355421591e#1fdd4c6d2b87b54c1a09ea76e7cb55355421591e"
+source = "git+https://github.com/Appolon24800/wgpu?rev=f196bac138769124727721d65d4c270e8542e6de#f196bac138769124727721d65d4c270e8542e6de"
 dependencies = [
  "arrayvec",
  "bit-set",
@@ -3483,7 +3483,7 @@ dependencies = [
 [[package]]
 name = "naga-types"
 version = "31.0.1"
-source = "git+https://github.com/Appolon24800/wgpu?rev=1fdd4c6d2b87b54c1a09ea76e7cb55355421591e#1fdd4c6d2b87b54c1a09ea76e7cb55355421591e"
+source = "git+https://github.com/Appolon24800/wgpu?rev=f196bac138769124727721d65d4c270e8542e6de#f196bac138769124727721d65d4c270e8542e6de"
 dependencies = [
  "bytemuck",
  "hashbrown 0.17.2",
@@ -6278,7 +6278,7 @@ checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 [[package]]
 name = "wgpu"
 version = "31.0.1"
-source = "git+https://github.com/Appolon24800/wgpu?rev=1fdd4c6d2b87b54c1a09ea76e7cb55355421591e#1fdd4c6d2b87b54c1a09ea76e7cb55355421591e"
+source = "git+https://github.com/Appolon24800/wgpu?rev=f196bac138769124727721d65d4c270e8542e6de#f196bac138769124727721d65d4c270e8542e6de"
 dependencies = [
  "arrayvec",
  "bitflags",
@@ -6307,7 +6307,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core"
 version = "31.0.1"
-source = "git+https://github.com/Appolon24800/wgpu?rev=1fdd4c6d2b87b54c1a09ea76e7cb55355421591e#1fdd4c6d2b87b54c1a09ea76e7cb55355421591e"
+source = "git+https://github.com/Appolon24800/wgpu?rev=f196bac138769124727721d65d4c270e8542e6de#f196bac138769124727721d65d4c270e8542e6de"
 dependencies = [
  "arrayvec",
  "bit-set",
@@ -6342,7 +6342,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-apple"
 version = "31.0.1"
-source = "git+https://github.com/Appolon24800/wgpu?rev=1fdd4c6d2b87b54c1a09ea76e7cb55355421591e#1fdd4c6d2b87b54c1a09ea76e7cb55355421591e"
+source = "git+https://github.com/Appolon24800/wgpu?rev=f196bac138769124727721d65d4c270e8542e6de#f196bac138769124727721d65d4c270e8542e6de"
 dependencies = [
  "wgpu-hal",
 ]
@@ -6350,7 +6350,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-emscripten"
 version = "31.0.1"
-source = "git+https://github.com/Appolon24800/wgpu?rev=1fdd4c6d2b87b54c1a09ea76e7cb55355421591e#1fdd4c6d2b87b54c1a09ea76e7cb55355421591e"
+source = "git+https://github.com/Appolon24800/wgpu?rev=f196bac138769124727721d65d4c270e8542e6de#f196bac138769124727721d65d4c270e8542e6de"
 dependencies = [
  "wgpu-hal",
 ]
@@ -6358,7 +6358,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-linux-android-bsd"
 version = "31.0.1"
-source = "git+https://github.com/Appolon24800/wgpu?rev=1fdd4c6d2b87b54c1a09ea76e7cb55355421591e#1fdd4c6d2b87b54c1a09ea76e7cb55355421591e"
+source = "git+https://github.com/Appolon24800/wgpu?rev=f196bac138769124727721d65d4c270e8542e6de#f196bac138769124727721d65d4c270e8542e6de"
 dependencies = [
  "wgpu-hal",
 ]
@@ -6366,7 +6366,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-wasm"
 version = "31.0.1"
-source = "git+https://github.com/Appolon24800/wgpu?rev=1fdd4c6d2b87b54c1a09ea76e7cb55355421591e#1fdd4c6d2b87b54c1a09ea76e7cb55355421591e"
+source = "git+https://github.com/Appolon24800/wgpu?rev=f196bac138769124727721d65d4c270e8542e6de#f196bac138769124727721d65d4c270e8542e6de"
 dependencies = [
  "wgpu-hal",
 ]
@@ -6374,7 +6374,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-windows"
 version = "31.0.1"
-source = "git+https://github.com/Appolon24800/wgpu?rev=1fdd4c6d2b87b54c1a09ea76e7cb55355421591e#1fdd4c6d2b87b54c1a09ea76e7cb55355421591e"
+source = "git+https://github.com/Appolon24800/wgpu?rev=f196bac138769124727721d65d4c270e8542e6de#f196bac138769124727721d65d4c270e8542e6de"
 dependencies = [
  "wgpu-hal",
 ]
@@ -6382,7 +6382,7 @@ dependencies = [
 [[package]]
 name = "wgpu-hal"
 version = "31.0.1"
-source = "git+https://github.com/Appolon24800/wgpu?rev=1fdd4c6d2b87b54c1a09ea76e7cb55355421591e#1fdd4c6d2b87b54c1a09ea76e7cb55355421591e"
+source = "git+https://github.com/Appolon24800/wgpu?rev=f196bac138769124727721d65d4c270e8542e6de#f196bac138769124727721d65d4c270e8542e6de"
 dependencies = [
  "android_system_properties",
  "arrayvec",
@@ -6435,7 +6435,7 @@ dependencies = [
 [[package]]
 name = "wgpu-naga-bridge"
 version = "31.0.1"
-source = "git+https://github.com/Appolon24800/wgpu?rev=1fdd4c6d2b87b54c1a09ea76e7cb55355421591e#1fdd4c6d2b87b54c1a09ea76e7cb55355421591e"
+source = "git+https://github.com/Appolon24800/wgpu?rev=f196bac138769124727721d65d4c270e8542e6de#f196bac138769124727721d65d4c270e8542e6de"
 dependencies = [
  "naga",
  "wgpu-types",
@@ -6444,7 +6444,7 @@ dependencies = [
 [[package]]
 name = "wgpu-sync"
 version = "31.0.1"
-source = "git+https://github.com/Appolon24800/wgpu?rev=1fdd4c6d2b87b54c1a09ea76e7cb55355421591e#1fdd4c6d2b87b54c1a09ea76e7cb55355421591e"
+source = "git+https://github.com/Appolon24800/wgpu?rev=f196bac138769124727721d65d4c270e8542e6de#f196bac138769124727721d65d4c270e8542e6de"
 dependencies = [
  "cfg-if",
  "lock_api",
@@ -6457,7 +6457,7 @@ dependencies = [
 [[package]]
 name = "wgpu-types"
 version = "31.0.1"
-source = "git+https://github.com/Appolon24800/wgpu?rev=1fdd4c6d2b87b54c1a09ea76e7cb55355421591e#1fdd4c6d2b87b54c1a09ea76e7cb55355421591e"
+source = "git+https://github.com/Appolon24800/wgpu?rev=f196bac138769124727721d65d4c270e8542e6de#f196bac138769124727721d65d4c270e8542e6de"
 dependencies = [
  "bitflags",
  "bytemuck",
