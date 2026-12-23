@@ -457,6 +457,10 @@ impl WgpuContext {
             required_features |= adapter.features()
                 & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::PIPELINE_STATISTICS_QUERY);
         }
+        if cfg!(target_os = "android") {
+            // For `PipelineStore`.
+            required_features |= adapter.features() & wgpu::Features::PIPELINE_CACHE;
+        }
         if dual_source_blending {
             required_features |= wgpu::Features::DUAL_SOURCE_BLENDING;
         } else {

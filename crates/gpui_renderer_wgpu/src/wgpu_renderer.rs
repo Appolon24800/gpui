@@ -1,5 +1,6 @@
 use crate::backdrop_cache::{self, BackdropCache, KeyScratch};
 use crate::layer_cache::{self, Group, LayerCache, Plan};
+use crate::pipeline_store::PipelineStore;
 #[cfg(not(target_family = "wasm"))]
 use crate::present_thread::PresentThread;
 use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
@@ -107,6 +108,11 @@ struct Ground {
 }
 
 const INSTANCE_TEXTURE_TEXEL_SIZE: u64 = 16;
+
+/// How many frames a window shows before the shaders it may need later are compiled, so that the
+/// first ones have the processor to themselves.
+#[cfg(not(target_family = "wasm"))]
+const COMPILE_AHEAD_AFTER: u32 = 3;
 
 /// How many pixels the flat middle of a quad has to cover to be drawn apart from the rest.
 const FLAT_LEAST: f32 = 40_000.;
@@ -282,7 +288,7 @@ struct WgpuPipelines {
     custom_target: wgpu::ColorTargetState,
     /// A pipeline per custom shader, created the first time a frame draws it. A shader that
     /// failed to compile is kept as `None`, so it is not compiled again every frame.
-    custom: FxHashMap<ShaderId, Option<wgpu::RenderPipeline>>,
+    custom: FxHashMap<ShaderId, CustomPipeline>,
     premultiplied_alpha: bool,
 }
 
@@ -321,6 +327,114 @@ struct InstanceBindings {
     monochrome_sprites: InstanceBinding,
     subpixel_sprites: InstanceBinding,
     polychrome_sprites: InstanceBinding,
+}
+
+/// One of the renderer's own pipelines on its way. A phone takes ten milliseconds and more to
+/// compile each when none is kept yet, so each gets a thread there.
+struct Compiling(
+    #[cfg(any(target_os = "android", test))] std::thread::JoinHandle<wgpu::RenderPipeline>,
+    #[cfg(not(any(target_os = "android", test)))] wgpu::RenderPipeline,
+);
+
+#[cfg(any(target_os = "android", test))]
+impl Compiling {
+    fn start(build: impl FnOnce() -> wgpu::RenderPipeline + Send + 'static) -> Self {
+        Self(std::thread::spawn(build))
+    }
+
+    fn finish(self) -> wgpu::RenderPipeline {
+        self.0
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+}
+
+#[cfg(not(any(target_os = "android", test)))]
+impl Compiling {
+    fn start(build: impl FnOnce() -> wgpu::RenderPipeline) -> Self {
+        Self(build())
+    }
+
+    fn finish(self) -> wgpu::RenderPipeline {
+        self.0
+    }
+}
+
+/// The pipeline of a custom shader, or where it is going to come from.
+enum CustomPipeline {
+    /// `None` when it failed to compile, which is logged once and leaves its instances undrawn.
+    Ready(Option<wgpu::RenderPipeline>),
+    /// Another thread compiles it. See [`WgpuRendererCore::compile_ahead`].
+    #[cfg(not(target_family = "wasm"))]
+    Compiling(std::sync::mpsc::Receiver<Option<wgpu::RenderPipeline>>),
+}
+
+/// What it takes to compile a custom shader, apart from the renderer so another thread can.
+struct ShaderCompiler {
+    device: Arc<wgpu::Device>,
+    globals: wgpu::BindGroupLayout,
+    instances: wgpu::BindGroupLayout,
+    target: wgpu::ColorTargetState,
+    transport: &'static str,
+    store: Option<Arc<PipelineStore>>,
+}
+
+impl ShaderCompiler {
+    /// `None` when the shader fails to compile, which is logged.
+    fn compile(&self, shader: ShaderId) -> Option<wgpu::RenderPipeline> {
+        let Some(program) = gpui::shader_program(shader) else {
+            log::error!("custom shader {} was never registered", shader.0);
+            return None;
+        };
+        let device = &self.device;
+
+        // The source was validated when it was registered, by the naga wgpu runs, so this
+        // only catches what the device itself rejects.
+        #[cfg(not(target_family = "wasm"))]
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(&program.label),
+            source: wgpu::ShaderSource::Wgsl(program.compose(self.transport).into()),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(&program.label),
+            bind_group_layouts: &[Some(&self.globals), Some(&self.instances)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(&program.label),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some(gpui::SHADER_VERTEX_ENTRY),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some(gpui::SHADER_FRAGMENT_ENTRY),
+                targets: &[Some(self.target.clone())],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: self.store.as_deref().map(PipelineStore::cache),
+        });
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(error) = gpui::block_on(scope.pop()) {
+            log::error!(
+                "custom shader `{}` failed to compile: {error}",
+                program.label
+            );
+            return None;
+        }
+        Some(pipeline)
+    }
 }
 
 struct WgpuBindGroupLayouts {
@@ -944,6 +1058,10 @@ struct WgpuRendererCore {
     lifted: Vec<Lifted>,
     /// The lifted group each filtered layer belongs to, as an index into `lifted`, or `NOT_LIFTED`.
     lift_of_effect: Vec<u32>,
+    /// The compiled shaders kept between launches, where the driver does not keep them itself.
+    pipeline_store: Option<Arc<PipelineStore>>,
+    /// How many frames the window has shown, up to [`COMPILE_AHEAD_AFTER`].
+    frames: u32,
     /// Draws every layer in place, so tests can compare lifted layers with drawn ones.
     #[cfg(test)]
     unlifted: bool,
@@ -1499,6 +1617,7 @@ impl WgpuRendererCore {
         alpha_mode: wgpu::CompositeAlphaMode,
         dual_source_blending: bool,
         uses_texture_instance_data: bool,
+        store: Option<&Arc<PipelineStore>>,
     ) -> WgpuPipelines {
         // Diagnostic guard: verify the device actually has
         // DUAL_SOURCE_BLENDING. We have a crash report (ZED-5G1) where a
@@ -1562,9 +1681,9 @@ impl WgpuRendererCore {
             write_mask: wgpu::ColorWrites::ALL,
         };
 
-        let create_pipeline = |name: &str,
-                               vs_entry: &str,
-                               fs_entry: &str,
+        let create_pipeline = |name: &'static str,
+                               vs_entry: &'static str,
+                               fs_entry: &'static str,
                                globals_layout: &wgpu::BindGroupLayout,
                                data_layout: &wgpu::BindGroupLayout,
                                texture_layout: Option<&wgpu::BindGroupLayout>,
@@ -1580,40 +1699,44 @@ impl WgpuRendererCore {
                 immediate_size: 0,
             });
 
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(name),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module,
-                    entry_point: Some(vs_entry),
-                    buffers: &[],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module,
-                    entry_point: Some(fs_entry),
-                    targets: color_targets,
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology,
-                    strip_index_format: None,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: None,
-                    polygon_mode: wgpu::PolygonMode::Fill,
-                    unclipped_depth: false,
-                    conservative: false,
-                },
-                depth_stencil: DEPTH_PREPASS.then(|| wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(depth_write_enabled),
-                    depth_compare: Some(wgpu::CompareFunction::Greater),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
+            let (device, module) = (device.clone(), module.clone());
+            let (color_targets, store) = (color_targets.to_vec(), store.cloned());
+            Compiling::start(move || {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(name),
+                    layout: Some(&pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &module,
+                        entry_point: Some(vs_entry),
+                        buffers: &[],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some(fs_entry),
+                        targets: &color_targets,
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology,
+                        strip_index_format: None,
+                        front_face: wgpu::FrontFace::Ccw,
+                        cull_mode: None,
+                        polygon_mode: wgpu::PolygonMode::Fill,
+                        unclipped_depth: false,
+                        conservative: false,
+                    },
+                    depth_stencil: DEPTH_PREPASS.then(|| wgpu::DepthStencilState {
+                        format: DEPTH_FORMAT,
+                        depth_write_enabled: Some(depth_write_enabled),
+                        depth_compare: Some(wgpu::CompareFunction::Greater),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState::default(),
+                    }),
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: store.as_deref().map(PipelineStore::cache),
+                })
             })
         };
 
@@ -1966,27 +2089,27 @@ impl WgpuRendererCore {
         );
 
         WgpuPipelines {
-            backdrops,
-            backdrop_punch,
-            gaussian,
-            pyramid_down,
-            pyramid_up,
-            soft_backdrops,
-            blit,
-            composite,
-            masked,
-            blurred,
-            quads,
-            plain_quads,
-            opaque_quads,
-            shadows,
-            path_tiles,
-            underlines,
-            mono_sprites,
-            subpixel_sprites,
-            subpixel_sprites_layered,
-            poly_sprites,
-            surfaces,
+            backdrops: backdrops.finish(),
+            backdrop_punch: backdrop_punch.map(Compiling::finish),
+            gaussian: gaussian.finish(),
+            pyramid_down: pyramid_down.finish(),
+            pyramid_up: pyramid_up.finish(),
+            soft_backdrops: soft_backdrops.map(Compiling::finish),
+            blit: blit.finish(),
+            composite: composite.finish(),
+            masked: masked.finish(),
+            blurred: blurred.finish(),
+            quads: quads.finish(),
+            plain_quads: plain_quads.finish(),
+            opaque_quads: opaque_quads.finish(),
+            shadows: shadows.finish(),
+            path_tiles: path_tiles.finish(),
+            underlines: underlines.finish(),
+            mono_sprites: mono_sprites.finish(),
+            subpixel_sprites: subpixel_sprites.map(Compiling::finish),
+            subpixel_sprites_layered: subpixel_sprites_layered.map(Compiling::finish),
+            poly_sprites: poly_sprites.finish(),
+            surfaces: surfaces.finish(),
             custom_target: color_target,
             custom: FxHashMap::default(),
             premultiplied_alpha,
@@ -2929,6 +3052,13 @@ impl WgpuRenderer {
 
         gpui::frame_stats::record(gpui::frame_stats::Phase::Encode, encode_start);
         #[cfg(not(target_family = "wasm"))]
+        if core.frames < COMPILE_AHEAD_AFTER {
+            core.frames += 1;
+            if core.frames == COMPILE_AHEAD_AFTER {
+                core.compile_ahead();
+            }
+        }
+        #[cfg(not(target_family = "wasm"))]
         if core.atlas.take_dropped_textures() {
             core.atlas.schedule_reclaim_poll();
         }
@@ -2952,6 +3082,7 @@ impl WgpuRendererCore {
         let software = adapter_info.device_type == wgpu::DeviceType::Cpu;
         let bind_group_layouts =
             Self::create_bind_group_layouts(&device, uses_texture_instance_data);
+        let pipeline_store = PipelineStore::open(&device, &adapter_info);
         let pipelines = Self::create_pipelines(
             &device,
             &bind_group_layouts,
@@ -2959,6 +3090,7 @@ impl WgpuRendererCore {
             alpha_mode,
             dual_source_blending,
             uses_texture_instance_data,
+            pipeline_store.as_ref(),
         );
         let atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("atlas_sampler"),
@@ -3106,6 +3238,8 @@ impl WgpuRendererCore {
             lifts: Vec::new(),
             lifted: Vec::new(),
             lift_of_effect: Vec::new(),
+            pipeline_store,
+            frames: 0,
             #[cfg(test)]
             unlifted: false,
             #[cfg(test)]
@@ -3133,6 +3267,7 @@ impl WgpuRendererCore {
             alpha_mode,
             self.dual_source_blending,
             self.uses_texture_instance_data,
+            self.pipeline_store.as_ref(),
         );
         // Kept layers and backdrops were drawn and blended by the old pipelines.
         self.resources.layer_cache.clear();
@@ -5223,81 +5358,72 @@ impl WgpuRendererCore {
         );
     }
 
-    /// The pipeline of a custom shader, compiled the first time a frame draws it. `None` means
-    /// it failed to compile, which is logged once and leaves its instances undrawn.
+    /// The pipeline of a custom shader, compiled the first time a frame draws it unless
+    /// [`Self::compile_ahead`] did.
     fn custom_pipeline(&mut self, shader: ShaderId) -> Option<wgpu::RenderPipeline> {
-        if let Some(pipeline) = self.resources.pipelines.custom.get(&shader) {
-            return pipeline.clone();
-        }
-        let pipeline = self.create_custom_pipeline(shader);
-        self.resources
-            .pipelines
-            .custom
-            .insert(shader, pipeline.clone());
+        let compiled = match self.resources.pipelines.custom.get(&shader) {
+            Some(CustomPipeline::Ready(pipeline)) => return pipeline.clone(),
+            #[cfg(not(target_family = "wasm"))]
+            Some(CustomPipeline::Compiling(done)) => done.recv().ok(),
+            None => None,
+        };
+        let pipeline = compiled.unwrap_or_else(|| self.shader_compiler().compile(shader));
+        let ready = CustomPipeline::Ready(pipeline.clone());
+        self.resources.pipelines.custom.insert(shader, ready);
         pipeline
     }
 
-    fn create_custom_pipeline(&self, shader: ShaderId) -> Option<wgpu::RenderPipeline> {
-        let Some(program) = gpui::shader_program(shader) else {
-            log::error!("custom shader {} was never registered", shader.0);
-            return None;
-        };
-        let transport = match self.uses_texture_instance_data {
-            true => CUSTOM_SHADER_WEBGL_TRANSPORT,
-            false => gpui::SHADER_STORAGE_TRANSPORT,
-        };
+    fn shader_compiler(&self) -> ShaderCompiler {
         let resources = self.resources();
-        let device = &resources.device;
-
-        // The source was validated when it was registered, by the naga wgpu runs, so this
-        // only catches what the device itself rejects.
-        #[cfg(not(target_family = "wasm"))]
-        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(&program.label),
-            source: wgpu::ShaderSource::Wgsl(program.compose(transport).into()),
-        });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some(&program.label),
-            bind_group_layouts: &[
-                Some(&resources.bind_group_layouts.shader_globals),
-                Some(&resources.bind_group_layouts.instances),
-            ],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(&program.label),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some(gpui::SHADER_VERTEX_ENTRY),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
+        ShaderCompiler {
+            device: Arc::clone(&resources.device),
+            globals: resources.bind_group_layouts.shader_globals.clone(),
+            instances: resources.bind_group_layouts.instances.clone(),
+            target: resources.pipelines.custom_target.clone(),
+            transport: match self.uses_texture_instance_data {
+                true => CUSTOM_SHADER_WEBGL_TRANSPORT,
+                false => gpui::SHADER_STORAGE_TRANSPORT,
             },
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some(gpui::SHADER_FRAGMENT_ENTRY),
-                targets: &[Some(resources.pipelines.custom_target.clone())],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        #[cfg(not(target_family = "wasm"))]
-        if let Some(error) = gpui::block_on(scope.pop()) {
-            log::error!(
-                "custom shader `{}` failed to compile: {error}",
-                program.label
-            );
-            return None;
+            store: self.pipeline_store.clone(),
         }
-        Some(pipeline)
+    }
+
+    /// Compiles every registered shader that no frame has drawn yet, on a thread of its own. A
+    /// phone's driver takes tens of milliseconds for one, which would hold up the first frame
+    /// that draws it. A frame that comes first waits for what is left.
+    #[cfg(not(target_family = "wasm"))]
+    fn compile_ahead(&mut self) {
+        let compiler = self.shader_compiler();
+        let custom = &mut self.resources.pipelines.custom;
+        let mut jobs = Vec::new();
+        for shader in (0..).map(ShaderId) {
+            if gpui::shader_program(shader).is_none() {
+                break;
+            }
+            if let std::collections::hash_map::Entry::Vacant(entry) = custom.entry(shader) {
+                let (done, compiling) = std::sync::mpsc::channel();
+                entry.insert(CustomPipeline::Compiling(compiling));
+                jobs.push((shader, done));
+            }
+        }
+        if jobs.is_empty() && compiler.store.is_none() {
+            return;
+        }
+        let spawned = std::thread::Builder::new()
+            .name("gpui-shaders".to_owned())
+            .spawn(move || {
+                for (shader, done) in jobs {
+                    // Nobody waits any more once the pipelines were rebuilt.
+                    done.send(compiler.compile(shader)).ok();
+                }
+                if let Some(store) = &compiler.store {
+                    store.save();
+                }
+            });
+        if let Err(error) = spawned {
+            // The senders are gone, so each shader is compiled when a frame draws it.
+            log::warn!("cannot start a thread to compile shaders: {error}");
+        }
     }
 
     fn draw_sprites(
@@ -7690,6 +7816,40 @@ mod tests {
             assert_eq!(image.as_raw(), expected.as_raw(), "case {case}");
         }
         assert!(started > 40, "only {started} frames had a ground");
+        Ok(())
+    }
+
+    #[test]
+    fn a_shader_compiled_ahead_draws_as_one_compiled_in_the_frame() -> anyhow::Result<()> {
+        let shader = gpui::Shader::new(gpui::ShaderSource::new(
+            "ahead",
+            "fn shade(input: ShaderInput) -> vec4<f32> { return input.colors[0]; }",
+        ))?;
+        let bounds = solid_quad(0., 0., 32., 32., gpui::red()).bounds;
+        let mut scene = Scene::default();
+        scene.insert_primitive(gpui::ShaderQuad {
+            order: 0,
+            shader: shader.id(),
+            opacity: 1.0,
+            time: 0.0,
+            bounds,
+            content_mask: ContentMask { bounds },
+            corner_radii: Corners::default(),
+            scale_factor: 1.0,
+            pad: [0; 3],
+            params: [0.0; 16],
+            colors: [[0.0, 0.0, 1.0, 1.0]; 4],
+        });
+        scene.finish();
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        renderer.core.compile_ahead();
+        let custom = &renderer.core.resources.pipelines.custom;
+        assert!(matches!(
+            custom.get(&shader.id()),
+            Some(CustomPipeline::Compiling(_))
+        ));
+        let image = renderer.render_scene_to_image(&scene, device_size(32, 32))?;
+        assert_pixel(&image, 16, 16, BLUE);
         Ok(())
     }
 

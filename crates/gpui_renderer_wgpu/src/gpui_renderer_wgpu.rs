@@ -3,6 +3,7 @@ mod colr;
 mod cosmic_text_system;
 mod layer_cache;
 #[cfg(not(target_family = "wasm"))]
+mod pipeline_store;
 mod present_thread;
 mod system_fonts;
 mod wgpu_atlas;
