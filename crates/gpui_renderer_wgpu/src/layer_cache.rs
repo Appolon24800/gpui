@@ -1,5 +1,6 @@
 //! Keeps the blurred result of filtered layers that a frame draws exactly as the frame before, so
 //! a layer that stands still is composited from its copy instead of being drawn and blurred again.
+//! So is a layer whose contents are said to stand still, blurred or not, however it moves.
 
 use gpui::{
     AtlasTextureId, Bounds, DrawOrder, LayerEffect, MonochromeSprite, PolychromeSprite,
@@ -91,7 +92,8 @@ impl LayerCache {
     /// `budget_px` pixels. A group whose key `rises` holds its vertical places relative to its
     /// region, so its copy serves it moved up or down by whole pixels as well. A group that
     /// `lingers` keeps its copy through frames that do not use it, since its key holds where it
-    /// stands on a grid and it comes back to that place every few frames.
+    /// stands on a grid and it comes back to that place every few frames. One known to stand
+    /// `still` is copied the first time, whatever the budget.
     pub(crate) fn plan(
         &mut self,
         index: usize,
@@ -99,6 +101,7 @@ impl LayerCache {
         region: [u32; 4],
         rises: bool,
         lingers: bool,
+        still: bool,
         budget_px: u64,
     ) -> Plan {
         if self.last.len() <= index {
@@ -131,7 +134,7 @@ impl LayerCache {
             };
         }
         let area = region[2] as u64 * region[3] as u64;
-        match seen && area > 0 && self.held_px + area <= budget_px {
+        match area > 0 && (still || seen && self.held_px + area <= budget_px) {
             true => {
                 if lingers {
                     self.lingering.insert(hash);
@@ -292,9 +295,10 @@ pub(crate) fn group_clip(scene: &Scene, group: &[usize]) -> Bounds<ScaledPixels>
 /// composite uses, such as an edge fade, rounded corners or a translation, is left out, since the
 /// composite runs every frame. Every vertical place is written less `rise`, so a group the caller
 /// lets rise is keyed apart from where it stands. Collects the atlas textures its sprites sample
-/// into `textures`, whose generations the caller adds. Returns false for a group that cannot be
-/// kept: one that does not blur, is scaled, or holds something drawn from more than its instance
-/// data (backdrops, custom shaders, paths, surfaces and native views).
+/// into `textures`, whose generations the caller adds. A group whose layer says that it stands
+/// still is known by the name it gives instead. Returns false for a group that cannot be kept:
+/// one that does not blur, is scaled, or holds something drawn from more than its instance data
+/// (backdrops, custom shaders, paths, surfaces and native views).
 pub(crate) fn write_key(
     scene: &Scene,
     group: &[usize],
@@ -310,7 +314,24 @@ pub(crate) fn write_key(
     };
     let first = scene.effects[*first];
     let (start, end) = (first.start, scene.effects[*last].end);
-    if !first.filter.blurs() || first.filter.scales() || end <= start {
+    if end <= start {
+        return false;
+    }
+    if let Some(still) = first.filter.still {
+        // An animated sprite moves on without the app painting it again.
+        let turning = |sprite: &MonochromeSprite| sprite.animation != SpriteAnimationId::NONE;
+        if within_range(&scene.monochrome_sprites, |item| item.order, start, end)
+            .iter()
+            .any(turning)
+        {
+            return false;
+        }
+        push(key, &still);
+        push_bounds(key, blurred);
+        push(key, &first.filter.blur.to_bits());
+        return true;
+    }
+    if !first.filter.blurs() || first.filter.scales() {
         return false;
     }
     let within = |order: DrawOrder| (start..end).contains(&order);
@@ -520,6 +541,7 @@ pub(crate) fn push_layer_look(key: &mut Vec<u8>, layer: &LayerEffect, rise: f32)
         filter.corners.bottom_right.0,
         filter.corners.bottom_left.0,
         filter.corner_smoothing,
+        filter.faded,
     ] {
         push(key, &value.to_bits());
     }

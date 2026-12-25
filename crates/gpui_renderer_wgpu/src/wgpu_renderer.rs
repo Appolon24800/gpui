@@ -612,8 +612,8 @@ struct MaskParams {
     corners: [f32; 4],
     /// How far the corners of `clip` are smoothed towards a squircle.
     corner_smoothing: f32,
-    /// Puts `texture_origin` on the eight byte boundary the shader reads it at.
-    pad_texture: f32,
+    /// How much of its opacity the layer loses as a whole.
+    faded: f32,
     /// Where the sampled texture starts in the frame, in device pixels.
     texture_origin: [f32; 2],
     /// The size of the sampled texture in texels: the frame's for a layer's own target, the
@@ -4375,9 +4375,10 @@ impl WgpuRendererCore {
             // Merged layers share the reach of the first, which decides how far the blur reads.
             let reach = scene.effects[*first].blur_reach(extent);
             let region = self.cache_region(layer, blurred, reach);
+            let still = scene.effects[*first].filter.still.is_some();
             let grid = self
                 .rise_grid(layer, blurred, reach)
-                .filter(|_| layer_cache::rises(scene, group));
+                .filter(|_| !still && layer_cache::rises(scene, group));
             let rises = grid.is_some();
             // The key holds vertical places from the grid line at or above the region, so two
             // frames share a key only when the group moved by whole steps of the grid.
@@ -4417,7 +4418,7 @@ impl WgpuRendererCore {
             plans.push(
                 self.resources
                     .layer_cache
-                    .plan(index, &key, region, rises, lingers, budget),
+                    .plan(index, &key, region, rises, lingers, still, budget),
             );
         }
         self.layer_key = key;
@@ -6964,7 +6965,7 @@ fn mask_params(
             layer.filter.corners.bottom_left.0,
         ],
         corner_smoothing: layer.filter.corner_smoothing,
-        pad_texture: 0.,
+        faded: layer.filter.faded,
         texture_origin: [0., 0.],
         texture_size: [frame_size.0 as f32, frame_size.1 as f32],
     }
@@ -7405,6 +7406,86 @@ mod tests {
             "a moved layer is drawn again beside a reused one"
         );
         assert_eq!(renderer.core.resources.layer_cache.len(), 1);
+        Ok(())
+    }
+
+    /// A scene of a white frame with a red page and a frosted strip in it, drawn at `scale`, moved
+    /// by `shift` and `faded`, in a layer that stands `still` or is drawn every time. The page
+    /// holds a blue square at `at`.
+    #[cfg(target_os = "linux")]
+    fn moved_page(at: f32, scale: f32, shift: f32, faded: f32, still: Option<u64>) -> Scene {
+        let rect = |x: f32, y: f32, width: f32, height: f32| Bounds {
+            origin: point(ScaledPixels(x), ScaledPixels(y)),
+            size: gpui::size(ScaledPixels(width), ScaledPixels(height)),
+        };
+        let frame = rect(0., 0., 96., 64.);
+        let filter = gpui::Filter {
+            scale,
+            translate: point(ScaledPixels(shift), ScaledPixels(0.)),
+            clip: frame,
+            corners: gpui::Corners::all(ScaledPixels(6.)),
+            faded,
+            still,
+            ..Default::default()
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0.0, 0.0, 96.0, 64.0, gpui::white()));
+        scene.push_filter(frame, frame.center(), frame, filter);
+        scene.insert_primitive(solid_quad(0.0, 0.0, 96.0, 64.0, gpui::red()));
+        scene.insert_primitive(solid_quad(at, 10.0, 24.0, 40.0, gpui::blue()));
+        scene.insert_primitive(gpui::Backdrop {
+            blur: 4.,
+            opacity: 1.,
+            bounds: rect(0., 40., 96., 24.),
+            content_mask: ContentMask { bounds: frame },
+            saturation: 1.,
+            ..Default::default()
+        });
+        scene.pop_filter();
+        scene.finish();
+        scene
+    }
+
+    /// A layer that stands still is drawn in the first frame that names it and only moved, scaled
+    /// and faded in the next ones, to the same pixels as when it is drawn every time.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_renderer_draws_a_still_layer_once() -> anyhow::Result<()> {
+        let size = device_size(96, 64);
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        for (scale, shift, faded) in [(0.98, 1., 0.), (0.9, 3.4, 0.), (0.9, 9.7, 0.6)] {
+            let kept = moved_page(20., scale, shift, faded, Some(7));
+            let kept = renderer.render_scene_to_image(&kept, size)?;
+            assert_eq!(renderer.core.resources.layer_cache.len(), 1);
+            let drawn = moved_page(20., scale, shift, faded, None);
+            let drawn = WgpuHeadlessRenderer::new()?.render_scene_to_image(&drawn, size)?;
+            assert!(kept == drawn, "at {scale}, {shift} and {faded}");
+        }
+        // Contents under another name are drawn again.
+        let other = moved_page(50., 0.9, 9.7, 0., Some(8));
+        let other = renderer.render_scene_to_image(&other, size)?;
+        let drawn = moved_page(50., 0.9, 9.7, 0., None);
+        let drawn = WgpuHeadlessRenderer::new()?.render_scene_to_image(&drawn, size)?;
+        assert!(other == drawn, "another page is drawn");
+        assert_eq!(renderer.core.resources.layer_cache.len(), 1);
+        Ok(())
+    }
+
+    /// A layer fades as one, so what it covers does not show through between its own parts.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_renderer_fades_a_layer_as_a_whole() -> anyhow::Result<()> {
+        let size = device_size(96, 64);
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        for scale in [1., 0.9] {
+            let half = moved_page(20., scale, 0., 0.5, None);
+            let half = renderer.render_scene_to_image(&half, size)?;
+            // The blue square lies over red, which it hides at any opacity of the whole.
+            let blue = half.get_pixel(30, 24).0;
+            assert!(blue[0].abs_diff(128) <= 1 && blue[2] >= 254, "{blue:?}");
+            let red = half.get_pixel(70, 24).0;
+            assert!(red[0] >= 254 && red[2].abs_diff(128) <= 1, "{red:?}");
+        }
         Ok(())
     }
 
@@ -8332,6 +8413,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(MaskParams, clip), 72);
         assert_eq!(std::mem::offset_of!(MaskParams, corners), 88);
         assert_eq!(std::mem::offset_of!(MaskParams, corner_smoothing), 104);
+        assert_eq!(std::mem::offset_of!(MaskParams, faded), 108);
         assert_eq!(std::mem::offset_of!(MaskParams, texture_origin), 112);
         assert_eq!(std::mem::offset_of!(MaskParams, texture_size), 120);
     }

@@ -42,8 +42,13 @@ const OVERSCAN_STEP: i32 = 32;
 /// The most the frame is drawn past an edge, in logical pixels.
 const OVERSCAN_MOST: f32 = 128.;
 /// How many frames a wider overscan is kept once nothing needs it, so a backdrop that comes and
-/// goes, a toast or a hover, does not resize the offscreen targets every time.
-const OVERSCAN_HOLD: u8 = 60;
+/// goes, a toast or a hover, does not resize the offscreen targets every time. A phone swaps whole
+/// screens whose blurs reach differently far, and making its targets again takes over 20 ms in
+/// the middle of the move, so there they keep their size for ten minutes of drawing.
+const OVERSCAN_HOLD: u32 = match cfg!(target_os = "android") {
+    true => 72_000,
+    false => 60,
+};
 use anyhow::{Context as _, Result, anyhow};
 use derive_more::{Deref, DerefMut};
 use futures::channel::oneshot;
@@ -1865,13 +1870,15 @@ pub struct Window {
     /// backdrop blur near them reads what lies there. See [`Scene::overscan`].
     pub(crate) backdrop_overscan: Size<DevicePixels>,
     /// Frames left before a wider overscan than the last frame needed shrinks.
-    overscan_hold_frames: u8,
+    overscan_hold_frames: u32,
     /// Until when frames may blur backdrops a level shallower, see [`Self::coarsen_backdrops`].
     /// `None` once the window has drawn the frame that ends it.
     coarse_backdrops_until: Option<Instant>,
     /// Where the glyph painted last landed in device pixels, `None` when it drew nothing, so
     /// text can tell how far its glyphs reach past the boxes it culls them with.
     pub(crate) last_glyph: Option<Bounds<ScaledPixels>>,
+    /// See [`Window::views_rendered`].
+    pub(crate) views_rendered: u64,
     /// How many scaled layers are open. Nothing inside one is drawn past the edges, since the
     /// scale could carry it back into the window.
     pub(crate) overscan_suppressed: usize,
@@ -3182,6 +3189,7 @@ impl Window {
             backdrop_overscan: Size::default(),
             coarse_backdrops_until: None,
             overscan_hold_frames: 0,
+            views_rendered: 0,
             overscan_suppressed: 0,
             last_glyph: None,
             layout_engine: Some(TaffyLayoutEngine::new()),
@@ -3898,6 +3906,13 @@ impl Window {
     /// which moves unevenly because no two frames begin equally long after their refresh.
     pub fn frame_time(&self) -> Instant {
         self.frame_time
+    }
+
+    /// How many views and components the window has rendered so far. An element whose layout and
+    /// prepaint leave the count as it was holds only cached views that replay, so what it paints
+    /// at the same place and opacity is what it painted in the frame before.
+    pub fn views_rendered(&self) -> u64 {
+        self.views_rendered
     }
 
     /// Schedule the given closure to be run directly after the current frame is rendered.
@@ -7196,6 +7211,8 @@ impl Window {
             translate: filter.translate.map_or_else(Point::default, |translation| {
                 translation.scale(scale_factor)
             }),
+            faded: filter.faded.unwrap_or(0.).clamp(0., 1.),
+            still: filter.still,
         };
         if filter.is_noop() {
             return f(self);

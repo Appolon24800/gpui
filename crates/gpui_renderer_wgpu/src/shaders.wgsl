@@ -2053,6 +2053,8 @@ struct Mask {
     clip: Bounds,
     corners: Corners,
     corner_smoothing: f32,
+    // How much of its opacity the layer loses as a whole.
+    faded: f32,
     // Where the sampled texture starts in the frame, and its size in texels. A layer's own target
     // holds the whole frame, a kept copy of a blurred layer only the part its composite reads.
     texture_origin: vec2<f32>,
@@ -2073,6 +2075,7 @@ struct MaskVarying {
     @location(7) @interpolate(flat) scale: f32,
     @location(8) @interpolate(flat) smoothing: f32,
     @location(9) @interpolate(flat) radius: f32,
+    @location(10) @interpolate(flat) shown: f32,
 }
 
 @vertex
@@ -2091,6 +2094,7 @@ fn vs_mask(@builtin(vertex_index) vertex_id: u32) -> MaskVarying {
     out.scale = mask.scale;
     out.smoothing = mask.corner_smoothing;
     out.radius = mask.pad;
+    out.shown = 1.0 - mask.faded;
     return out;
 }
 
@@ -2098,7 +2102,7 @@ fn unpack_mask(m: MaskVarying) -> Mask {
     return Mask(Bounds(m.source.xy, m.source.zw), Bounds(m.fade.xy, m.fade.zw),
         m.transform.xy, m.transform.zw, m.scale, m.fades.x, m.fades.y, m.fades.z, m.fades.w,
         m.radius, Bounds(m.clip.xy, m.clip.zw), unpack_corners(m.corners), m.smoothing,
-        m.texture.xy, m.texture.zw);
+        1.0 - m.shown, m.texture.xy, m.texture.zw);
 }
 
 // Plain layers can still scale and translate, but never fade or round their edges.
@@ -2106,7 +2110,7 @@ fn unpack_mask(m: MaskVarying) -> Mask {
 fn fs_composite(input: MaskVarying) -> @location(0) vec4<f32> {
     let mask = unpack_mask(input);
     let point = mask_source(mask, input.position.xy);
-    return mask_sample(mask, point) * mask_edge(mask, input.position.xy, point);
+    return mask_sample(mask, point) * mask_edge(mask, input.position.xy, point) * input.shown;
 }
 
 @fragment
@@ -2117,7 +2121,7 @@ fn fs_mask(input: MaskVarying) -> @location(0) vec4<f32> {
     if (coverage <= 0.0) {
         return vec4<f32>(0.0);
     }
-    return mask_sample(mask, source_point) * coverage;
+    return mask_sample(mask, source_point) * coverage * input.shown;
 }
 
 // `fs_composite` and `fs_mask` where they come to a plain copy: the pixels of
@@ -2127,7 +2131,7 @@ fn fs_copy(input: MaskVarying) -> @location(0) vec4<f32> {
     let source_point = input.transform.xy
         + (input.position.xy - input.transform.zw - input.transform.xy) / input.scale;
     let uv = (source_point - input.texture.xy) / input.texture.zw;
-    return textureSampleLevel(t_sprite, s_sprite, uv, 0.0);
+    return textureSampleLevel(t_sprite, s_sprite, uv, 0.0) * input.shown;
 }
 
 // `fs_mask` for a layer the gaussian has only blurred across, which runs the pass down on the
@@ -2165,7 +2169,7 @@ fn fs_mask_gaussian(input: MaskVarying) -> @location(0) vec4<f32> {
         weight += below + above;
         tap += 1.0;
     }
-    return total / max(weight, 0.0001) * coverage;
+    return total / max(weight, 0.0001) * coverage * input.shown;
 }
 
 // Where a destination pixel of a layer reads its source, undoing the layer's transform.

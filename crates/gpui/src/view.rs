@@ -434,6 +434,7 @@ struct ViewElementCacheKey {
 #[cfg(not(gpui_hot_reload))]
 #[inline]
 fn render_view<V: View>(view: V, window: &mut Window, cx: &mut App) -> AnyElement {
+    window.views_rendered += 1;
     view.render(window, cx).into_any_element()
 }
 
@@ -446,6 +447,7 @@ fn render_view<V: View>(view: V, window: &mut Window, cx: &mut App) -> AnyElemen
         view.render(window, cx).into_any_element()
     }
 
+    window.views_rendered += 1;
     subsecond::HotFn::current(render_view_impl::<V>).call((view, window, cx))
 }
 
@@ -1216,6 +1218,20 @@ mod tests {
             );
             assert_eq!(drawn.shown(cx), drawn.refreshed(cx));
         }
+    }
+
+    #[crate::test]
+    fn a_view_that_replays_is_not_counted_as_rendered(cx: &mut TestAppContext) {
+        let drawn = Drawn::open(cx);
+        let count = |cx: &mut TestAppContext| {
+            cx.update_window(drawn.window.into(), |_, window, _| window.views_rendered())
+                .expect("the window is open")
+        };
+        let opened = count(cx);
+        drawn.shell.update(cx, |_, cx| cx.notify());
+        assert_eq!(count(cx) - opened, 1, "the shell alone");
+        drawn.leaves[0].update(cx, |_, cx| cx.notify());
+        assert!(count(cx) - opened > 2, "a view in the pane as well");
     }
 
     #[crate::test]

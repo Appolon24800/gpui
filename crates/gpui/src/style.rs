@@ -530,6 +530,13 @@ pub struct LayerFilter {
     /// Clip the layer to the element's bounds and its rounded corners. An element without
     /// rounded corners paints as it would without the layer.
     pub clip_corners: bool,
+    /// Fade the layer as a whole, from 0 for one that shows in full to 1 for one that is gone.
+    /// Only the wgpu renderer does.
+    pub faded: Option<f32>,
+    /// Promises that the layer paints the same in every frame that gives this name, wherever the
+    /// layer itself moves, so that it is drawn once. Glass in it has to lie over what the layer
+    /// paints itself. Only the wgpu renderer makes use of it.
+    pub still: Option<u64>,
 }
 
 impl LayerFilter {
@@ -541,6 +548,8 @@ impl LayerFilter {
             && self.fade_left.is_none()
             && self.fade_right.is_none()
             && !self.clip_corners
+            && self.faded.is_none_or(|faded| faded <= 0.)
+            && self.still.is_none()
             && self.scale.is_none_or(|scale| scale == 1.0)
             && self
                 .translate

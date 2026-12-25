@@ -2320,6 +2320,12 @@ pub struct Filter {
     pub corners: Corners<ScaledPixels>,
     /// How far the corners of `clip` are smoothed towards a squircle, from 0 to 1, as on a quad.
     pub corner_smoothing: f32,
+    /// How much of its opacity the layer loses as a whole, from 0 to 1. Only the wgpu renderer
+    /// fades it.
+    pub faded: f32,
+    /// Names contents that every frame naming them draws the same, so that a renderer can draw
+    /// them once and only move the picture. Only the wgpu renderer does.
+    pub still: Option<SpanId>,
 }
 
 /// The widest blur, as a standard deviation in scaled pixels, that runs as a gaussian at full
@@ -2471,6 +2477,8 @@ impl Default for Filter {
             clip: Bounds::default(),
             corners: Corners::default(),
             corner_smoothing: 0.0,
+            faded: 0.0,
+            still: None,
         }
     }
 }
@@ -2478,7 +2486,11 @@ impl Default for Filter {
 impl Filter {
     /// Whether the layer changes its contents at all.
     pub fn is_noop(&self) -> bool {
-        self.blur <= 0. && !self.masks() && !self.transforms()
+        self.blur <= 0.
+            && !self.masks()
+            && !self.transforms()
+            && self.faded <= 0.
+            && self.still.is_none()
     }
 
     /// Whether the layer is clipped to rounded corners on its way back.
