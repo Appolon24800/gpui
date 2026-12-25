@@ -150,7 +150,7 @@ impl LayerCache {
     }
 
     /// How many copies are kept.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
@@ -540,8 +540,8 @@ pub(crate) fn push_layer_look(key: &mut Vec<u8>, layer: &LayerEffect, rise: f32)
         filter.corners.top_right.0,
         filter.corners.bottom_right.0,
         filter.corners.bottom_left.0,
+        filter.opacity,
         filter.corner_smoothing,
-        filter.faded,
     ] {
         push(key, &value.to_bits());
     }

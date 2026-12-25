@@ -3,7 +3,7 @@ use etagere::{AtlasAllocator, size2};
 use gpui::{
     AtlasBackend, AtlasInvalidationFlag, AtlasKey, AtlasState, AtlasTextureId, AtlasTextureKind,
     AtlasTextureList, AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, RenderImage,
-    RenderImageParams, Size, image_tile,
+    RenderImageParams, Size,
 };
 use parking_lot::Mutex;
 use std::{
@@ -56,11 +56,11 @@ const BELT_CHUNK: u64 = 4 << 20;
 const BELT_KEPT: u64 = 2 * BELT_CHUNK;
 
 pub struct WgpuAtlas {
-    state: Mutex<AtlasState<WgpuAtlasTextures>>,
+    state: Arc<Mutex<AtlasState<WgpuAtlasTextures>>>,
     glyphs_invalidated: AtlasInvalidationFlag,
-    /// The images [`Self::preload`] took in, so that one dropped before anything painted it does
+    /// The images [`Self::preloader`] took in, so that one dropped before anything painted it does
     /// not keep its tile.
-    preloaded: Mutex<Vec<(Weak<RenderImage>, AtlasKey)>>,
+    preloaded: Arc<Mutex<Vec<(Weak<RenderImage>, AtlasKey)>>>,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -127,9 +127,9 @@ impl WgpuAtlas {
         });
         let glyphs_invalidated = state.glyphs_invalidated_flag();
         WgpuAtlas {
-            state: Mutex::new(state),
+            state: Arc::new(Mutex::new(state)),
             glyphs_invalidated,
-            preloaded: Mutex::new(Vec::new()),
+            preloaded: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -141,13 +141,27 @@ impl WgpuAtlas {
         )
     }
 
+    /// What [`Self::preload`]s images into this atlas from any thread, for as long as it lives.
+    pub(crate) fn preloader(&self) -> impl Fn(&Arc<RenderImage>) + Send + Sync + 'static {
+        let (state, preloaded) = (Arc::downgrade(&self.state), Arc::downgrade(&self.preloaded));
+        move |image| {
+            if let (Some(state), Some(preloaded)) = (state.upgrade(), preloaded.upgrade()) {
+                Self::preload(&state, &preloaded, image);
+            }
+        }
+    }
+
     /// Takes in the first frame of `image` before anything paints it, from any thread. The next
     /// frame carries its pixels over, see [`Self::uploads`].
     ///
     /// The thread that draws looks tiles up all the time and writes to the queue in every frame,
     /// and wgpu holds a lock of the queue for as long as `Queue::write_texture` copies. So the
     /// pixels go into a buffer of their own, and the atlas is locked only to find them a place.
-    pub(crate) fn preload(&self, image: &Arc<RenderImage>) {
+    fn preload(
+        atlas: &Mutex<AtlasState<WgpuAtlasTextures>>,
+        preloaded: &Mutex<Vec<(Weak<RenderImage>, AtlasKey)>>,
+        image: &Arc<RenderImage>,
+    ) {
         let key = AtlasKey::Image(RenderImageParams {
             image_id: image.id,
             frame_index: 0,
@@ -156,21 +170,21 @@ impl WgpuAtlas {
             return;
         };
         let (device, format) = {
-            let state = self.state.lock();
+            let state = atlas.lock();
             if state.contains(&key) {
                 return;
             }
             let textures = &state.backend;
             (Arc::clone(&textures.device), textures.color_texture_format)
         };
-        let (size, bytes, padding) = image_tile(image.size(0), bytes);
+        let size = image.size(0);
         let Some((buffer, bytes_per_row)) =
-            staged(&device, size, &swizzle_upload_data(&bytes, format))
+            staged(&device, size, &swizzle_upload_data(bytes, format))
         else {
             return;
         };
 
-        let mut state = self.state.lock();
+        let mut state = atlas.lock();
         // The device can have been replaced meanwhile.
         if state.contains(&key) || !Arc::ptr_eq(&state.backend.device, &device) {
             return;
@@ -189,11 +203,11 @@ impl WgpuAtlas {
             offset: 0,
             bytes_per_row,
         });
-        state.adopt(key.clone(), tile, padding);
+        state.adopt(key.clone(), tile);
         drop(state);
 
         let mut dropped = Vec::new();
-        let mut preloaded = self.preloaded.lock();
+        let mut preloaded = preloaded.lock();
         preloaded.retain(|(image, key)| {
             let alive = image.strong_count() > 0;
             if !alive {
@@ -204,7 +218,33 @@ impl WgpuAtlas {
         preloaded.push((Arc::downgrade(image), key));
         drop(preloaded);
         for key in &dropped {
-            self.remove(key);
+            Self::remove_from(atlas, key);
+        }
+    }
+
+    fn remove_from(atlas: &Mutex<AtlasState<WgpuAtlasTextures>>, key: &AtlasKey) {
+        #[cfg(not(target_family = "wasm"))]
+        let reclaim_targets = {
+            let mut state = atlas.lock();
+            let dropped_before = state.backend.dropped_texture_count;
+            state.remove(key);
+            (state.backend.dropped_texture_count != dropped_before).then(|| {
+                (
+                    Arc::clone(&state.backend.device),
+                    Arc::clone(&state.backend.queue),
+                    Arc::clone(&state.backend.reclaim_poll),
+                )
+            })
+        };
+        #[cfg(target_family = "wasm")]
+        atlas.lock().remove(key);
+        #[cfg(not(target_family = "wasm"))]
+        if let Some((device, queue, reclaim_poll)) = reclaim_targets {
+            match device.poll(wgpu::PollType::Poll) {
+                Ok(wgpu::PollStatus::QueueEmpty) => {}
+                Ok(_) => Self::schedule_reclaim_poll_with(device, queue, reclaim_poll),
+                Err(error) => log::debug!("wgpu atlas remove poll skipped: {error}"),
+            }
         }
     }
 
@@ -253,11 +293,11 @@ impl WgpuAtlas {
     #[cfg(not(target_family = "wasm"))]
     pub fn schedule_reclaim_poll(&self) {
         let (device, queue, reclaim_poll) = {
-            let lock = self.state.lock();
+            let state = self.state.lock();
             (
-                Arc::clone(&lock.backend.device),
-                Arc::clone(&lock.backend.queue),
-                Arc::clone(&lock.backend.reclaim_poll),
+                Arc::clone(&state.backend.device),
+                Arc::clone(&state.backend.queue),
+                Arc::clone(&state.backend.reclaim_poll),
             )
         };
         Self::schedule_reclaim_poll_with(device, queue, reclaim_poll);
@@ -386,8 +426,8 @@ impl WgpuAtlas {
     /// replays a paint from before the image was dropped, so callers must skip
     /// those sprites rather than assume the texture exists.
     pub fn get_texture_info(&self, id: AtlasTextureId) -> Option<WgpuTextureInfo> {
-        let lock = self.state.lock();
-        let texture = lock.backend.storage.get(id)?;
+        let state = self.state.lock();
+        let texture = state.backend.storage.get(id)?;
         Some(WgpuTextureInfo {
             view: texture.view.clone(),
             generation: texture.generation,
@@ -410,6 +450,7 @@ impl WgpuAtlas {
         self.state.lock().clear(|textures| {
             textures.device = context.device.clone();
             textures.queue = context.queue.clone();
+            textures.max_texture_size = textures.device.limits().max_texture_dimension_2d;
             textures.color_texture_format = context.color_texture_format();
             textures.storage = WgpuAtlasStorage::default();
             textures.uploads.clear();
@@ -425,6 +466,18 @@ impl WgpuAtlas {
 }
 
 impl PlatformAtlas for WgpuAtlas {
+    fn get_or_insert_svg_with(
+        &self,
+        key: gpui::RenderSvgParams,
+        build: &mut dyn FnMut() -> Result<Option<gpui::SvgAlphaMask>>,
+    ) -> Result<Option<gpui::AtlasEntry>> {
+        self.state.lock().get_or_insert_svg_with(key, build)
+    }
+
+    fn max_texture_dimension(&self) -> DevicePixels {
+        DevicePixels(self.state.lock().backend.max_texture_size as i32)
+    }
+
     fn get_or_insert_with<'a>(
         &self,
         key: AtlasKey,
@@ -434,42 +487,20 @@ impl PlatformAtlas for WgpuAtlas {
     }
 
     fn remove(&self, key: &AtlasKey) {
-        #[cfg(not(target_family = "wasm"))]
-        let reclaim_targets = {
-            let mut lock = self.state.lock();
-            let dropped_before = lock.backend.dropped_texture_count;
-            lock.remove(key);
-            (lock.backend.dropped_texture_count != dropped_before).then(|| {
-                (
-                    Arc::clone(&lock.backend.device),
-                    Arc::clone(&lock.backend.queue),
-                    Arc::clone(&lock.backend.reclaim_poll),
-                )
-            })
-        };
-        #[cfg(target_family = "wasm")]
-        self.state.lock().remove(key);
-        #[cfg(not(target_family = "wasm"))]
-        if let Some((device, queue, reclaim_poll)) = reclaim_targets {
-            match device.poll(wgpu::PollType::Poll) {
-                Ok(wgpu::PollStatus::QueueEmpty) => {}
-                Ok(_) => Self::schedule_reclaim_poll_with(device, queue, reclaim_poll),
-                Err(error) => log::debug!("wgpu atlas remove poll skipped: {error}"),
-            }
-        }
+        Self::remove_from(&self.state, key);
     }
 
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
         #[cfg(not(target_family = "wasm"))]
         let reclaim_targets = {
-            let mut lock = self.state.lock();
-            let dropped_before = lock.backend.dropped_texture_count;
-            lock.remove_where(predicate);
-            (lock.backend.dropped_texture_count != dropped_before).then(|| {
+            let mut state = self.state.lock();
+            let dropped_before = state.backend.dropped_texture_count;
+            state.remove_where(predicate);
+            (state.backend.dropped_texture_count != dropped_before).then(|| {
                 (
-                    Arc::clone(&lock.backend.device),
-                    Arc::clone(&lock.backend.queue),
-                    Arc::clone(&lock.backend.reclaim_poll),
+                    Arc::clone(&state.backend.device),
+                    Arc::clone(&state.backend.queue),
+                    Arc::clone(&state.backend.reclaim_poll),
                 )
             })
         };
@@ -1022,6 +1053,13 @@ mod tests {
     }
 
     fn test_device_and_queue() -> anyhow::Result<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
+        let (_, _, device, queue) = test_device(None)?;
+        Ok((Arc::new(device), Arc::new(queue)))
+    }
+
+    fn test_device(
+        max_texture_size: Option<u32>,
+    ) -> anyhow::Result<(wgpu::Instance, wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
         block_on(async {
             let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
                 backends: wgpu::Backends::all(),
@@ -1039,13 +1077,17 @@ mod tests {
                 })
                 .await
                 .map_err(|error| anyhow::anyhow!("failed to request adapter: {error}"))?;
+            let mut required_limits = wgpu::Limits::downlevel_defaults()
+                .using_resolution(adapter.limits())
+                .using_alignment(adapter.limits());
+            if let Some(limit) = max_texture_size {
+                required_limits.max_texture_dimension_2d = limit;
+            }
             let (device, queue) = adapter
                 .request_device(&wgpu::DeviceDescriptor {
                     label: Some("wgpu_atlas_test_device"),
                     required_features: wgpu::Features::empty(),
-                    required_limits: wgpu::Limits::downlevel_defaults()
-                        .using_resolution(adapter.limits())
-                        .using_alignment(adapter.limits()),
+                    required_limits,
                     memory_hints: wgpu::MemoryHints::MemoryUsage,
                     trace: wgpu::Trace::Off,
                     experimental_features: wgpu::ExperimentalFeatures::disabled(),
@@ -1053,8 +1095,46 @@ mod tests {
                 })
                 .await
                 .map_err(|error| anyhow::anyhow!("failed to request device: {error}"))?;
-            Ok((Arc::new(device), Arc::new(queue)))
+            Ok((instance, adapter, device, queue))
         })
+    }
+
+    #[test]
+    fn device_replacement_updates_texture_limit() -> anyhow::Result<()> {
+        let context = |limit| -> anyhow::Result<_> {
+            let (instance, adapter, device, queue) = test_device(Some(limit))?;
+            Ok(WgpuContext::from_native_adapter_and_device(
+                instance,
+                adapter,
+                device,
+                queue,
+                false,
+                wgpu::TextureFormat::Bgra8Unorm,
+            ))
+        };
+        let small = context(1024)?;
+        let large = context(2048)?;
+        let atlas = WgpuAtlas::from_context(&small);
+        let key = AtlasKey::Image(RenderImageParams {
+            image_id: ImageId(1),
+            frame_index: 0,
+        });
+        let size = Size {
+            width: DevicePixels(1025),
+            height: DevicePixels(1),
+        };
+        let insert = || {
+            atlas.get_or_insert_with(key.clone(), &mut || {
+                Ok(Some((size, Cow::Owned(vec![0; 1025 * 4]))))
+            })
+        };
+
+        assert!(insert().is_err());
+        atlas.handle_device_lost(&large);
+        assert!(insert()?.is_some());
+        atlas.handle_device_lost(&small);
+        assert!(insert().is_err());
+        Ok(())
     }
 
     #[test]
@@ -1159,8 +1239,10 @@ mod tests {
             wgpu::TextureFormat::Rgba8Unorm,
         ));
         let cover = |edge: u32| {
-            let pixels = image::RgbaImage::from_pixel(edge, edge, image::Rgba([1, 2, 3, 255]));
-            Arc::new(RenderImage::new(vec![image::Frame::new(pixels)]))
+            let pixels = [1, 2, 3, 255].repeat((edge * edge) as usize);
+            let frame = gpui::ImageFrame::from_bgra(edge, edge, pixels, Duration::ZERO)
+                .expect("the pixels fill the image");
+            Arc::new(RenderImage::from_frames([frame]))
         };
         let key = |image: &RenderImage| {
             AtlasKey::Image(RenderImageParams {
@@ -1168,12 +1250,12 @@ mod tests {
                 frame_index: 0,
             })
         };
-        // One that shares a texture and has a border, and one with a texture of its own.
+        // One that shares a texture, and one with a texture of its own.
         for edge in [96, 700] {
             let image = cover(edge);
             let decoder = std::thread::spawn({
-                let (atlas, image) = (atlas.clone(), image.clone());
-                move || atlas.preload(&image)
+                let (preload, image) = (atlas.preloader(), image.clone());
+                move || preload(&image)
             });
             decoder.join().expect("the decoder ran");
             let tile = atlas
@@ -1183,7 +1265,7 @@ mod tests {
 
             let dropped = key(&image);
             drop(image);
-            atlas.preload(&cover(8));
+            atlas.preloader()(&cover(8));
             assert!(!atlas.contains(&dropped), "nothing can paint it any more");
         }
         Ok(())
@@ -1243,8 +1325,8 @@ mod tests {
 
         assert_ne!(wide_tile.texture_id, small_tile.texture_id);
         {
-            let lock = atlas.state.lock();
-            let wide_texture = lock
+            let state = atlas.state.lock();
+            let wide_texture = state
                 .backend
                 .storage
                 .get(wide_tile.texture_id)
